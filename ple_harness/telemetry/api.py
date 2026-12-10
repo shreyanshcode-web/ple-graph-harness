@@ -276,12 +276,14 @@ def start_telemetry_server(
                 elements = payload.get("elements") or []
                 env_name = str(payload.get("environment") or "earth")
                 steps = int(payload.get("steps") or 120)
+                solver_profile = str(payload.get("solver_profile") or "unreal_chaos")
                 overrides = payload.get("env_overrides")
                 try:
                     sim_res = simulate_physics_steps(
                         elements,
                         environment=env_name,
                         steps=steps,
+                        solver_profile=solver_profile,
                         env_overrides=overrides,
                     )
                     self._send_json(HTTPStatus.OK, sim_res)

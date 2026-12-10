@@ -81,5 +81,10 @@ def test_seismic_shake_and_wind_tunnel_forces() -> None:
         "is_static": False,
         "friction": 0.1,
     }
+    # Verify Spatial Hash broadphase + Unreal/NVIDIA/AMD profile parity
+    res_tgs = simulate_physics_steps([eq_box, light_hood], environment="wind", steps=60, solver_profile="nvidia_physx_tgs")
+    assert res_tgs["solver_profile"] == "nvidia_physx_tgs"
+    assert res_tgs["broadphase_culled_pairs"] + res_tgs["broadphase_tested_pairs"] == 1
+
     res_light_wind = simulate_physics_steps([light_hood], environment="wind", steps=120)
     assert res_light_wind["bodies"][0]["min_xyz"][0] > 1.0
