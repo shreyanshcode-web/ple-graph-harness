@@ -1,0 +1,386 @@
+"""Concrete model providers for Google Gemini, Anthropic Claude, OpenAI-compatible, and Mock."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+import httpx
+
+from .base import ModelProvider, ModelResponse, clean_model_text
+
+
+def _retry_http(fn: Callable[[], httpx.Response], *, attempts: int = 3) -> httpx.Response:
+    last_exc: Optional[Exception] = None
+    delay = 0.75
+    for attempt in range(attempts):
+        try:
+            resp = fn()
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if attempt < attempts - 1:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+class OpenAICompatibleProvider(ModelProvider):
+    """Supports OpenAI, gpt-oss-120b, glm-5.2, llama-4-maverick, gemma-4-26b, Ollama, vLLM."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        cache: Any = None,
+        timeout_sec: float = 120.0,
+    ) -> None:
+        super().__init__(model_id, cache=cache)
+        self.base_url = (
+            base_url
+            or os.environ.get("MODEL_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
+        self.api_key = (
+            api_key
+            or os.environ.get("MODEL_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or "ple-proxy-token"
+        )
+        self.timeout_sec = timeout_sec
+
+    @property
+    def provider_name(self) -> str:
+        return "openai-compatible"
+
+    def _send_chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+        json_mode: bool,
+    ) -> ModelResponse:
+        endpoint = f"{self.base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        is_gpt5_or_o = self.model_id.lower().startswith(("gpt-5", "o1", "o3", "o4"))
+
+        payload: Dict[str, Any] = {
+            "model": self.model_id,
+            "messages": messages,
+        }
+        if not is_gpt5_or_o:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            key = "max_completion_tokens" if is_gpt5_or_o else "max_tokens"
+            payload[key] = max_tokens
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        def _post() -> httpx.Response:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                r = client.post(endpoint, headers=headers, json=payload)
+                if r.status_code in (400, 422) and json_mode and "response_format" in r.text:
+                    # Graceful capability fallback inspired by agent-users llm_client.py
+                    fallback_payload = dict(payload)
+                    fallback_payload.pop("response_format", None)
+                    return client.post(endpoint, headers=headers, json=fallback_payload)
+                return r
+
+        resp = _retry_http(_post)
+        data = resp.json()
+        choices = data.get("choices") or []
+        text = ""
+        finish_reason = "stop"
+        if choices:
+            msg = choices[0].get("message") or {}
+            raw_content = msg.get("content", "")
+            if isinstance(raw_content, list):
+                text = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in raw_content
+                )
+            else:
+                text = str(raw_content or "")
+            finish_reason = choices[0].get("finish_reason") or "stop"
+
+        usage = data.get("usage") or {}
+        return ModelResponse(
+            text=clean_model_text(text),
+            model_id=self.model_id,
+            provider=self.provider_name,
+            finish_reason=finish_reason,
+            prompt_tokens=int(usage.get("prompt_tokens") or 0),
+            completion_tokens=int(usage.get("completion_tokens") or 0),
+            raw=data,
+        )
+
+
+class GeminiProvider(ModelProvider):
+    """Supports Google-sponsored Gemini models via GOOGLE_GEMINI_BASE_URL or MODEL_BASE_URL."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        cache: Any = None,
+        timeout_sec: float = 120.0,
+    ) -> None:
+        super().__init__(model_id, cache=cache)
+        self.base_url = (
+            base_url
+            or os.environ.get("GOOGLE_GEMINI_BASE_URL")
+            or os.environ.get("MODEL_BASE_URL")
+            or "https://generativelanguage.googleapis.com"
+        ).rstrip("/")
+        self.api_key = (
+            api_key
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("MODEL_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or "ple-proxy-token"
+        )
+        self.timeout_sec = timeout_sec
+
+    @property
+    def provider_name(self) -> str:
+        return "gemini"
+
+    def _send_chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+        json_mode: bool,
+    ) -> ModelResponse:
+        # If evaluator proxy exposes an OpenAI-compatible path on MODEL_BASE_URL without GOOGLE_GEMINI_BASE_URL
+        if os.environ.get("OPENAI_BASE_URL") and not os.environ.get("GOOGLE_GEMINI_BASE_URL"):
+            oai = OpenAICompatibleProvider(
+                self.model_id,
+                base_url=os.environ["OPENAI_BASE_URL"],
+                api_key=self.api_key,
+                cache=None,
+                timeout_sec=self.timeout_sec,
+            )
+            return oai._send_chat(
+                messages, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode
+            )
+
+        clean_model = self.model_id.removeprefix("models/")
+        endpoint = f"{self.base_url}/v1beta/models/{clean_model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+
+        system_parts: List[str] = []
+        contents: List[Dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            text = msg.get("content", "")
+            if role == "system":
+                system_parts.append(text)
+            else:
+                mapped_role = "model" if role == "assistant" else "user"
+                contents.append({"role": mapped_role, "parts": [{"text": text}]})
+
+        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_tokens
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload: Dict[str, Any] = {
+            "contents": contents or [{"role": "user", "parts": [{"text": ""}]}],
+            "generationConfig": gen_cfg,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+
+        def _post() -> httpx.Response:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                return client.post(endpoint, headers=headers, json=payload)
+
+        resp = _retry_http(_post)
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        text = ""
+        finish_reason = "stop"
+        if candidates:
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+            finish_reason = str(candidates[0].get("finishReason") or "STOP").lower()
+
+        meta = data.get("usageMetadata") or {}
+        return ModelResponse(
+            text=clean_model_text(text),
+            model_id=self.model_id,
+            provider=self.provider_name,
+            finish_reason=finish_reason,
+            prompt_tokens=int(meta.get("promptTokenCount") or 0),
+            completion_tokens=int(meta.get("candidatesTokenCount") or 0),
+            raw=data,
+        )
+
+
+class AnthropicProvider(ModelProvider):
+    """Supports Claude Opus 5.5 and Anthropic-compatible endpoints."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        cache: Any = None,
+        timeout_sec: float = 120.0,
+    ) -> None:
+        super().__init__(model_id, cache=cache)
+        self.base_url = (
+            base_url
+            or os.environ.get("ANTHROPIC_BASE_URL")
+            or os.environ.get("MODEL_BASE_URL")
+            or "https://api.anthropic.com"
+        ).rstrip("/")
+        self.api_key = (
+            api_key
+            or os.environ.get("ANTHROPIC_API_KEY")
+            or os.environ.get("MODEL_API_KEY")
+            or "ple-proxy-token"
+        )
+        self.timeout_sec = timeout_sec
+
+    @property
+    def provider_name(self) -> str:
+        return "anthropic"
+
+    def _send_chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+        json_mode: bool,
+    ) -> ModelResponse:
+        endpoint = f"{self.base_url}/v1/messages"
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        sys_msgs = [m["content"] for m in messages if m.get("role") == "system"]
+        chat_msgs = [
+            {"role": m.get("role", "user"), "content": m.get("content", "")}
+            for m in messages
+            if m.get("role") != "system"
+        ]
+        if json_mode:
+            sys_msgs.append("Respond strictly with a single valid JSON object and no markdown.")
+
+        payload: Dict[str, Any] = {
+            "model": self.model_id,
+            "messages": chat_msgs or [{"role": "user", "content": "Proceed."}],
+            "max_tokens": max_tokens or 4096,
+            "temperature": temperature,
+        }
+        if sys_msgs:
+            payload["system"] = "\n\n".join(sys_msgs)
+
+        def _post() -> httpx.Response:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                return client.post(endpoint, headers=headers, json=payload)
+
+        resp = _retry_http(_post)
+        data = resp.json()
+        blocks = data.get("content") or []
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        usage = data.get("usage") or {}
+        return ModelResponse(
+            text=clean_model_text(text),
+            model_id=self.model_id,
+            provider=self.provider_name,
+            finish_reason=str(data.get("stop_reason") or "stop"),
+            prompt_tokens=int(usage.get("input_tokens") or 0),
+            completion_tokens=int(usage.get("output_tokens") or 0),
+            raw=data,
+        )
+
+
+class MockEchoProvider(ModelProvider):
+    """Deterministic zero-key provider for offline smoke tests, CI, and ablation replays."""
+
+    def __init__(self, model_id: str = "mock/ple-deterministic", *, cache: Any = None) -> None:
+        super().__init__(model_id, cache=cache)
+
+    @property
+    def provider_name(self) -> str:
+        return "mock"
+
+    def _send_chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+        json_mode: bool,
+    ) -> ModelResponse:
+        last_user = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                last_user = m.get("content", "")
+                break
+
+        if json_mode or "sub_queries" in last_user.lower() or "json" in messages[0].get("content", "").lower():
+            if "sub_queries" in messages[0].get("content", "").lower():
+                body = json.dumps(
+                    {
+                        "sub_queries": [
+                            "structural grid coordinates beam elevation",
+                            "mechanical duct chilled water clearance",
+                            "applicable building code clause",
+                            "latest revision superseded parameters",
+                        ]
+                    }
+                )
+            elif "action" in messages[0].get("content", "").lower():
+                body = json.dumps(
+                    {
+                        "thought": "Workspace scanned and graph memory verified; emitting final deliverable summary.",
+                        "action": "finish",
+                        "args": {
+                            "summary": f"Completed engineering verification for request: {last_user[:140]}"
+                        },
+                    }
+                )
+            else:
+                body = json.dumps({"ok": True, "summary": last_user[:160]})
+        else:
+            body = f"[MockProvider:{self.model_id}] Verified engineering plan for: {last_user[:180]}"
+
+        return ModelResponse(
+            text=body,
+            model_id=self.model_id,
+            provider=self.provider_name,
+            finish_reason="stop",
+            prompt_tokens=max(16, len(last_user) // 4),
+            completion_tokens=max(12, len(body) // 4),
+        )

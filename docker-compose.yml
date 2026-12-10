@@ -1,0 +1,60 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: ple-redis-l1
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - ple_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  ple-harness:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.harness
+    container_name: ple-agent-harness
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PORT: "8765"
+      PLE_ENABLE_TELEMETRY: "true"
+      PLE_TELEMETRY_PORT: "8080"
+      REDIS_URL: "redis://redis:6379/0"
+      PLE_SQLITE_PATH: "/var/lib/ple_harness/ple_memory.db"
+      PLE_STATE_DIR: "/var/lib/ple_harness"
+      PLE_CIPHER_SUITE: "aes-256-gcm"
+      MODEL_API: "${MODEL_API:-google-cloud/gemini-4-hydrogen}"
+      PLE_AGENT_DRIVER: "${PLE_AGENT_DRIVER:-native}"
+    ports:
+      - "8765:8765"
+      - "8080:8080"
+    volumes:
+      - ple_sqlite_data:/var/lib/ple_harness
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4096M
+    restart: unless-stopped
+
+  sim-ui:
+    build:
+      context: ../ple-3d-studio
+      dockerfile: Dockerfile
+    container_name: ple-threejs-studio
+    depends_on:
+      - ple-harness
+    ports:
+      - "3000:80"
+    restart: unless-stopped
+
+volumes:
+  ple_redis_data:
+  ple_sqlite_data:

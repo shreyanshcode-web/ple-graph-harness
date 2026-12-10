@@ -1,0 +1,432 @@
+"""MCP JSON-RPC 2.0 server & relay bridge making Graph Memory + Solvers usable by ANY AI agent."""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any, Callable, Dict, List, Optional
+
+from ..engineering.physics_sim import simulate_physics_steps
+from ..engineering.sculta_engine import SCULTA_DISCIPLINE_TEMPLATES, ScultaSandboxRunner
+from ..engineering.solvers import (
+    check_cooling_tower_npv,
+    check_footing_bearing_and_settlement,
+    convert_unit,
+    detect_3d_clashes,
+)
+from ..memory.graph_tools import GraphMemoryTools
+from ..memory.updater import GraphMemoryUpdater
+from ..security.audit import TamperEvidentAuditLedger
+
+
+class PLEMemoryMCPServer:
+    """Model Context Protocol (MCP) JSON-RPC 2.0 server exposing PLE Graph & Physics tools.
+
+    Compatible with Claude Code, Gemini CLI / Antigravity, Codex, Cursor, Hermes, Pi,
+    LangChain MCP adapters, and any MCP-compliant AI agent.
+    """
+
+    PROTOCOL_VERSION = "2024-11-05"
+
+    def __init__(
+        self,
+        *,
+        graph_tools: GraphMemoryTools,
+        updater: GraphMemoryUpdater,
+        audit: TamperEvidentAuditLedger,
+        sculta_runner: Optional[ScultaSandboxRunner] = None,
+        cad_agent: Any = None,
+        session_id: str = "mcp-default",
+    ) -> None:
+        self.graph_tools = graph_tools
+        self.updater = updater
+        self.audit = audit
+        self.sculta_runner = sculta_runner
+        self.cad_agent = cad_agent
+        self.session_id = session_id
+        self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+            "graph_ingest_episode": self._tool_ingest,
+            "graph_insight_forge": self._tool_insight_forge,
+            "graph_panorama_search": self._tool_panorama,
+            "graph_quick_search": self._tool_quick_search,
+            "graph_dependency_trace": self._tool_dependency_trace,
+            "clash_detect_3d": self._tool_clash_detect,
+            "physics_simulate_3d": self._tool_physics_simulate,
+            "sculta_eval_3d": self._tool_sculta_eval,
+            "sculta_agent_create_3d": self._tool_sculta_agent_create,
+            "sculta_templates": self._tool_sculta_templates,
+            "unit_convert": self._tool_unit_convert,
+            "footing_check": self._tool_footing_check,
+            "cooling_tower_npv": self._tool_cooling_npv,
+            "audit_verify_chain": self._tool_audit_verify,
+        }
+
+    def tool_definitions(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": "graph_ingest_episode",
+                "description": "Ingest a drawing callout, specification excerpt, calculation, or revision into the encrypted bitemporal knowledge graph.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_ref": {"type": "string"},
+                        "content": {"type": "string"},
+                        "action_type": {"type": "string", "default": "OBSERVATION"},
+                        "discipline": {"type": "string"},
+                    },
+                    "required": ["source_ref", "content"],
+                },
+            },
+            {
+                "name": "graph_insight_forge",
+                "description": "Multi-subquery deep retrieval across the engineering knowledge graph with dependency chains and superseded-revision warnings.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "task_requirement": {"type": "string", "default": ""},
+                        "max_sub_queries": {"type": "integer", "default": 5},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "graph_panorama_search",
+                "description": "Bitemporal search separating active specifications from superseded/expired revisions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "include_expired": {"type": "boolean", "default": True},
+                        "limit": {"type": "integer", "default": 25},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "graph_quick_search",
+                "description": "Fast BM25 + TF-IDF hybrid search over active engineering facts and entities.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "default": 10},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "graph_dependency_trace",
+                "description": "Trace multi-hop dependencies for an entity (sheet, structural member, code clause, parameter).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "entity_name": {"type": "string"},
+                        "max_hops": {"type": "integer", "default": 2},
+                    },
+                    "required": ["entity_name"],
+                },
+            },
+            {
+                "name": "clash_detect_3d",
+                "description": "Detect 3D AABB hard clashes and minimum-clearance violations across structural & MEP components.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "elements": {"type": "array", "items": {"type": "object"}},
+                        "min_clearance_m": {"type": "number", "default": 0.05},
+                    },
+                    "required": ["elements"],
+                },
+            },
+            {
+                "name": "unit_convert",
+                "description": "Dimension-checked SI / US Customary engineering unit conversion.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "number"},
+                        "from_unit": {"type": "string"},
+                        "to_unit": {"type": "string"},
+                    },
+                    "required": ["value", "from_unit", "to_unit"],
+                },
+            },
+            {
+                "name": "footing_check",
+                "description": "Check spread footing bearing pressure, safety factor, and 1D clay consolidation settlement.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "column_load_kn": {"type": "number"},
+                        "width_m": {"type": "number"},
+                        "length_m": {"type": "number"},
+                        "allowable_bearing_kpa": {"type": "number"},
+                        "clay_thickness_m": {"type": "number", "default": 0.0},
+                        "cc": {"type": "number", "default": 0.0},
+                        "e0": {"type": "number", "default": 1.0},
+                        "sigma0_kpa": {"type": "number", "default": 100.0},
+                    },
+                    "required": ["column_load_kn", "width_m", "length_m", "allowable_bearing_kpa"],
+                },
+            },
+            {
+                "name": "cooling_tower_npv",
+                "description": "Calculate 25-year HVAC cooling tower lifecycle Net Present Value (NPV) cost.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "capex_usd": {"type": "number"},
+                        "annual_energy_usd": {"type": "number"},
+                        "annual_water_maint_usd": {"type": "number"},
+                        "discount_rate": {"type": "number", "default": 0.06},
+                        "years": {"type": "integer", "default": 25},
+                    },
+                    "required": ["capex_usd", "annual_energy_usd", "annual_water_maint_usd"],
+                },
+            },
+            {
+                "name": "audit_verify_chain",
+                "description": "Verify SHA-256 hash chain, HMAC-SHA256 signatures, and Merkle root of the execution audit ledger.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "physics_simulate_3d",
+                "description": "Simulate rigid-body gravity, seismic shake (ASCE 7), hydrostatic buoyancy, and aerodynamic wind drag at fixed 60Hz timesteps.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "elements": {"type": "array", "items": {"type": "object"}},
+                        "environment": {"type": "string", "enum": ["earth", "seismic", "flood", "wind", "moon", "zero_g"], "default": "earth"},
+                        "steps": {"type": "integer", "default": 120},
+                    },
+                    "required": ["elements"],
+                },
+            },
+            {
+                "name": "sculta_eval_3d",
+                "description": "Compile and strictly verify watertight 3D CAD geometry using Sculta-Pipe DSL inside an isolated sandbox, exporting .glb/.step/.svg/.png and checking 3D clashes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "strict": {"type": "boolean", "default": True},
+                        "unit": {"type": "string", "default": "m"},
+                    },
+                    "required": ["code"],
+                },
+            },
+            {
+                "name": "sculta_agent_create_3d",
+                "description": "Use the 3D CAD Co-Pilot Agent to create engineering objects from natural language inside Sculta + Blender sandbox and verify watertightness and 3D clashes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "discipline": {"type": "string", "default": "mechanical"},
+                        "mode": {"type": "string", "enum": ["append", "replace"], "default": "append"},
+                        "existing_objects": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": ["prompt"],
+                },
+            },
+            {
+                "name": "sculta_templates",
+                "description": "Return starter Sculta-Pipe 3D CAD templates for Structural, Civil, Electrical, and Mechanical PLE disciplines.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+        ]
+
+    def handle_rpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Process one JSON-RPC 2.0 MCP message and return response dict (or None for notifications)."""
+        rpc_id = request.get("id")
+        method = request.get("method", "")
+        params = request.get("params") or {}
+
+        if method == "notifications/initialized":
+            return None
+
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": self.PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "ple-graph-memory-mcp", "version": "0.1.0"},
+                },
+            }
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"tools": self.tool_definitions()},
+            }
+
+        if method == "tools/call":
+            tool_name = params.get("name", "")
+            args = params.get("arguments") or {}
+            handler = self._tool_handlers.get(tool_name)
+            if handler is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32601, "message": f"Unknown MCP tool: {tool_name}"},
+                }
+            try:
+                out = handler(args)
+                self.audit.record(
+                    session_id=self.session_id,
+                    event_type=f"mcp_tool:{tool_name}",
+                    payload={"args": args, "ok": True},
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(out, indent=2, default=str)}],
+                        "structuredContent": out,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"Error executing {tool_name}: {exc}"}],
+                    },
+                }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(self) -> None:
+        """Run line-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+                sys.stdout.write(json.dumps(err) + "\n")
+                sys.stdout.flush()
+                continue
+            resp = self.handle_rpc(req)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp, default=str) + "\n")
+                sys.stdout.flush()
+
+    def _tool_ingest(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ep_id = self.updater.record_observation(
+            action_type=args.get("action_type", "OBSERVATION"),
+            source_ref=args["source_ref"],
+            content=args["content"],
+            discipline=args.get("discipline"),
+        )
+        flushed = self.updater.flush_now()
+        return {"episode_id": ep_id, "flushed": flushed, "stats": self.updater.graph.statistics()}
+
+    def _tool_insight_forge(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        res = self.graph_tools.insight_forge(
+            args["query"],
+            task_requirement=args.get("task_requirement", ""),
+            max_sub_queries=int(args.get("max_sub_queries", 5)),
+        )
+        return res.to_dict()
+
+    def _tool_panorama(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        res = self.graph_tools.panorama_search(
+            args["query"],
+            include_expired=bool(args.get("include_expired", True)),
+            limit=int(args.get("limit", 25)),
+        )
+        return res.to_dict()
+
+    def _tool_quick_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        res = self.graph_tools.quick_search(
+            args["query"],
+            limit=int(args.get("limit", 10)),
+        )
+        return res.to_dict()
+
+    def _tool_dependency_trace(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self.graph_tools.dependency_trace(
+            args["entity_name"],
+            max_hops=int(args.get("max_hops", 2)),
+        )
+
+    def _tool_clash_detect(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return detect_3d_clashes(
+            args["elements"],
+            min_clearance_m=float(args.get("min_clearance_m", 0.05)),
+        )
+
+    def _tool_physics_simulate(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return simulate_physics_steps(
+            args["elements"],
+            environment=str(args.get("environment") or "earth"),
+            steps=int(args.get("steps") or 120),
+        )
+
+    def _tool_unit_convert(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return convert_unit(
+            float(args["value"]),
+            str(args["from_unit"]),
+            str(args["to_unit"]),
+        )
+
+    def _tool_footing_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return check_footing_bearing_and_settlement(
+            column_load_kn=float(args["column_load_kn"]),
+            width_m=float(args["width_m"]),
+            length_m=float(args["length_m"]),
+            allowable_bearing_kpa=float(args["allowable_bearing_kpa"]),
+            clay_thickness_m=float(args.get("clay_thickness_m", 0.0)),
+            cc=float(args.get("cc", 0.0)),
+            e0=float(args.get("e0", 1.0)),
+            sigma0_kpa=float(args.get("sigma0_kpa", 100.0)),
+        )
+
+    def _tool_cooling_npv(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return check_cooling_tower_npv(
+            capex_usd=float(args["capex_usd"]),
+            annual_energy_usd=float(args["annual_energy_usd"]),
+            annual_water_maint_usd=float(args["annual_water_maint_usd"]),
+            discount_rate=float(args.get("discount_rate", 0.06)),
+            years=int(args.get("years", 25)),
+        )
+
+    def _tool_audit_verify(self, _args: Dict[str, Any]) -> Dict[str, Any]:
+        return self.audit.verify_chain()
+
+    def _tool_sculta_eval(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.sculta_runner is None:
+            raise RuntimeError("ScultaSandboxRunner is not initialized")
+        res = self.sculta_runner.eval_script(
+            str(args["code"]),
+            session_id=self.session_id,
+            strict=bool(args.get("strict", True)),
+            unit=str(args.get("unit", "m")),
+        )
+        return res.to_dict()
+
+    def _tool_sculta_agent_create(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.cad_agent is None:
+            raise RuntimeError("ScultaBuilderAgent is not initialized")
+        return self.cad_agent.build_objects(
+            prompt=str(args["prompt"]),
+            discipline=str(args.get("discipline") or "mechanical"),
+            existing_objects=args.get("existing_objects") or [],
+            mode=str(args.get("mode") or "append"),
+            session_id=self.session_id,
+        )
+
+    def _tool_sculta_templates(self, _args: Dict[str, Any]) -> Dict[str, Any]:
+        return SCULTA_DISCIPLINE_TEMPLATES

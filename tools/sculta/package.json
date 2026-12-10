@@ -1,0 +1,8 @@
+{
+  "name": "ple-sculta-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "sculta-3d": "^0.4.6"
+  }
+}

@@ -1,0 +1,230 @@
+"""Multi-format engineering workspace parsers (PDF, DXF, IFC4/STEP, CSV, JSON, YAML, MD)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class ParsedEngineeringFile:
+    path: str
+    kind: str
+    text_summary: str
+    structured: Dict[str, Any] = field(default_factory=dict)
+    bim_elements: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def read_text_auto(path: Path) -> str:
+    raw = path.read_bytes()
+    for enc in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_pdf_text(path: Path, max_pages: int = 60) -> str:
+    """Extract PDF text using PyMuPDF if available, else pure-Python pypdf."""
+    try:
+        import fitz  # type: ignore
+
+        chunks: List[str] = []
+        with fitz.open(str(path)) as doc:
+            for idx, page in enumerate(doc):
+                if idx >= max_pages:
+                    break
+                txt = page.get_text()
+                if txt.strip():
+                    chunks.append(f"[Page {idx + 1}]\n{txt}")
+        return "\n\n".join(chunks)
+    except ImportError:
+        pass
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(path))
+    chunks = []
+    for idx, page in enumerate(reader.pages[:max_pages]):
+        txt = page.extract_text() or ""
+        if txt.strip():
+            chunks.append(f"[Page {idx + 1}]\n{txt}")
+    return "\n\n".join(chunks)
+
+
+def parse_dxf_ascii(text: str, source_name: str) -> Dict[str, Any]:
+    """Pure-Python ASCII DXF entity/layer/callout extractor (plus ezdxf when available)."""
+    lines = [ln.rstrip("\r\n") for ln in text.splitlines()]
+    layers = set()
+    texts: List[str] = []
+    entity_counts: Dict[str, int] = {}
+
+    i = 0
+    current_entity = None
+    while i + 1 < len(lines):
+        code = lines[i].strip()
+        val = lines[i + 1].strip()
+        if code == "0":
+            current_entity = val
+            if val not in ("SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB", "ENDSEQ"):
+                entity_counts[val] = entity_counts.get(val, 0) + 1
+        elif code == "8" and val:
+            layers.add(val)
+        elif code in ("1", "3") and current_entity in ("TEXT", "MTEXT", "ATTRIB") and val:
+            texts.append(val)
+        i += 2
+
+    return {
+        "source": source_name,
+        "layers": sorted(layers),
+        "entity_counts": entity_counts,
+        "callouts": texts[:120],
+    }
+
+
+_IFC_ENTITY_RE = re.compile(r"^(#\d+)\s*=\s*(IFC[A-Z0-9_]+)\((.*)\)\s*;", re.IGNORECASE)
+_IFC_STR_RE = re.compile(r"'([^']*)'")
+_IFC_PT_RE = re.compile(r"IFCCARTESIANPOINT\(\(([^)]+)\)\)", re.IGNORECASE)
+
+
+def parse_ifc_step(text: str, source_name: str) -> Dict[str, Any]:
+    """Pure-Python IFC4 / STEP physical-file inspector extracting BIM entities and coordinates."""
+    counts: Dict[str, int] = {}
+    elements: List[Dict[str, Any]] = []
+    points: Dict[str, List[float]] = {}
+
+    for line in text.splitlines():
+        line_s = line.strip()
+        m = _IFC_ENTITY_RE.match(line_s)
+        if not m:
+            continue
+        eid, etype, args = m.group(1), m.group(2).upper(), m.group(3)
+        counts[etype] = counts.get(etype, 0) + 1
+
+        if etype == "IFCCARTESIANPOINT":
+            pt_m = _IFC_PT_RE.search(line_s)
+            if pt_m:
+                try:
+                    coords = [float(x.strip()) for x in pt_m.group(1).split(",")]
+                    points[eid] = coords
+                except ValueError:
+                    pass
+
+        if etype in {
+            "IFCBEAM",
+            "IFCCOLUMN",
+            "IFCWALL",
+            "IFCWALLSTANDARDCASE",
+            "IFCSLAB",
+            "IFCFOOTING",
+            "IFCPIPESEGMENT",
+            "IFCDUCTSEGMENT",
+            "IFCFIRESUPPRESSIONTERMINAL",
+            "IFCAIRTERMINAL",
+            "IFCFLOWSEGMENT",
+        }:
+            strs = _IFC_STR_RE.findall(args)
+            global_id = strs[0] if len(strs) >= 1 else eid
+            name = strs[1] if len(strs) >= 2 and strs[1] else f"{etype}_{eid}"
+            elements.append(
+                {
+                    "id": eid,
+                    "global_id": global_id,
+                    "ifc_type": etype,
+                    "name": name,
+                    "source": source_name,
+                }
+            )
+
+    return {
+        "source": source_name,
+        "schema": "IFC4" if "IFC4" in text[:1000].upper() else "IFC",
+        "entity_counts": counts,
+        "elements": elements[:200],
+        "cartesian_points_count": len(points),
+    }
+
+
+def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngineeringFile:
+    """Parse any engineering project file into clean text + structured metadata."""
+    suffix = path.suffix.lower()
+    rel_name = path.name
+
+    if suffix == ".pdf":
+        text = parse_pdf_text(path)[:max_chars]
+        return ParsedEngineeringFile(path=str(path), kind="pdf", text_summary=text)
+
+    raw_text = read_text_auto(path)
+
+    if suffix == ".dxf":
+        dxf = parse_dxf_ascii(raw_text, rel_name)
+        summary = (
+            f"DXF {rel_name}: layers={dxf['layers']}, "
+            f"entities={dxf['entity_counts']}, callouts={dxf['callouts'][:25]}"
+        )
+        return ParsedEngineeringFile(path=str(path), kind="dxf", text_summary=summary, structured=dxf)
+
+    if suffix == ".ifc":
+        ifc = parse_ifc_step(raw_text, rel_name)
+        summary = (
+            f"IFC ({ifc['schema']}) {rel_name}: counts={ifc['entity_counts']}, "
+            f"elements={len(ifc['elements'])}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="ifc",
+            text_summary=summary,
+            structured=ifc,
+            bim_elements=ifc["elements"],
+        )
+
+    if suffix == ".json":
+        try:
+            obj = json.loads(raw_text)
+            bim = obj.get("elements", []) if isinstance(obj, dict) and isinstance(obj.get("elements"), list) else []
+            pretty = json.dumps(obj, indent=2)[:max_chars]
+            return ParsedEngineeringFile(
+                path=str(path),
+                kind="json",
+                text_summary=pretty,
+                structured=obj if isinstance(obj, dict) else {"items": obj},
+                bim_elements=bim,
+            )
+        except Exception:
+            pass
+
+    if suffix == ".csv":
+        rows = list(csv.reader(io.StringIO(raw_text)))
+        preview = "\n".join(", ".join(r) for r in rows[:80])
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="csv",
+            text_summary=preview[:max_chars],
+            structured={"row_count": len(rows), "headers": rows[0] if rows else []},
+        )
+
+    if suffix in (".yaml", ".yml"):
+        try:
+            import yaml
+
+            parsed = yaml.safe_load(raw_text)
+            return ParsedEngineeringFile(
+                path=str(path),
+                kind="yaml",
+                text_summary=raw_text[:max_chars],
+                structured=parsed if isinstance(parsed, dict) else {"data": parsed},
+            )
+        except Exception:
+            pass
+
+    return ParsedEngineeringFile(
+        path=str(path),
+        kind=suffix.lstrip(".") or "text",
+        text_summary=raw_text[:max_chars],
+    )

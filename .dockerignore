@@ -1,0 +1,13 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+node_modules
+tools/sculta/node_modules
+*.db
+*.db-wal
+*.db-shm
+.env
+logs
