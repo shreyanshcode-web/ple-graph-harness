@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Any, Dict, List, Optional
@@ -10,6 +11,7 @@ from ..memory.graph_tools import GraphMemoryTools
 from ..memory.updater import GraphMemoryUpdater
 from ..models.base import ModelProvider
 from ..security.audit import TamperEvidentAuditLedger
+from .physics_sim import ENVIRONMENT_PRESETS, simulate_physics_steps
 from .sculta_engine import ScultaRunResult, ScultaSandboxRunner
 from .solvers import detect_3d_clashes
 
@@ -30,9 +32,11 @@ def _make_box_obj(
     shape: str = "box",
     op: str = "solid",
     code_ref: str = "AGENT-GENERATED",
+    material_type: Optional[str] = None,
+    body_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a Three.js Y-up object record (`cy` is vertical elevation)."""
-    return {
+    rec: Dict[str, Any] = {
         "id": obj_id,
         "name": name,
         "shape": shape,
@@ -53,6 +57,11 @@ def _make_box_obj(
         "sheet": "AI-COPILOT",
         "code_ref": code_ref,
     }
+    if material_type:
+        rec["material_type"] = material_type
+    if body_type:
+        rec["body_type"] = body_type
+    return rec
 
 
 def _extract_count(prompt: str, default: int = 1, max_val: int = 12) -> int:
@@ -130,6 +139,118 @@ def _objects_to_sculta(objects: List[Dict[str, Any]], title: str) -> str:
     if len(names) >= 2:
         lines.append(f"clearance({names[0]}, {names[-1]})")
     return "\n".join(lines)
+
+
+_AUTONOMOUS_AGENT_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "inspect_scene",
+        "description": "Inspect all 3D objects in the workspace, physics environment, and any hard 3D clashes.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "create_objects",
+        "description": "Create new 3D engineering objects in Y-up meters (Y=0 is concrete slab) with material and static/dynamic properties.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "replace_existing": {"type": "boolean"},
+                "objects": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "shape": {
+                                "type": "string",
+                                "enum": [
+                                    "box",
+                                    "ibeam",
+                                    "gear",
+                                    "spring",
+                                    "cooling_tower",
+                                    "truss",
+                                    "sphere",
+                                    "cylinder",
+                                    "cone",
+                                    "torus",
+                                    "pipe",
+                                ],
+                            },
+                            "discipline": {
+                                "type": "string",
+                                "enum": ["structural", "civil", "electrical", "mechanical", "fire_protection"],
+                            },
+                            "category": {"type": "string"},
+                            "material_type": {"type": "string"},
+                            "body_type": {"type": "string", "enum": ["static", "dynamic"]},
+                            "min_xyz": {"type": "array", "items": {"type": "number"}},
+                            "max_xyz": {"type": "array", "items": {"type": "number"}},
+                            "op": {"type": "string", "enum": ["solid", "cut"]},
+                            "color": {"type": "string"},
+                            "code_ref": {"type": "string"},
+                        },
+                        "required": ["id", "name", "shape", "discipline", "min_xyz", "max_xyz"],
+                    },
+                },
+            },
+            "required": ["objects"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "modify_object",
+        "description": "Modify bounds, material, shape, or static/dynamic body_type of an existing 3D object by ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "min_xyz": {"type": "array", "items": {"type": "number"}},
+                "max_xyz": {"type": "array", "items": {"type": "number"}},
+                "material_type": {"type": "string"},
+                "body_type": {"type": "string", "enum": ["static", "dynamic"]},
+                "shape": {"type": "string"},
+                "op": {"type": "string", "enum": ["solid", "cut"]},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "delete_object",
+        "description": "Delete objects from the scene by ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+            "required": ["ids"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "simulate_and_verify",
+        "description": "Run rigid-body multi-physics simulation, AABB 3D clash detection, and Sculta --strict compilation on current objects.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "steps": {"type": "integer"},
+                "environment": {
+                    "type": "string",
+                    "enum": ["earth", "seismic", "flood", "wind", "moon", "zero_g"],
+                },
+            },
+        },
+    },
+]
+
+_AUTONOMOUS_SYSTEM_INSTRUCTION = (
+    "You are an autonomous Principal Physical-Engineering Agent powered by Gemini. "
+    "Create 3D engineering objects (`create_objects`), ALWAYS simulate them with `simulate_and_verify`, "
+    "inspect any hard clashes, sinking, excessive drift, or high bearing pressure (>500 kPa), and call "
+    "`modify_object` or `create_objects` to add footings/isolators/pontoons or reroute pipes until `overall_pass` is true."
+)
 
 
 class ScultaBuilderAgent:
@@ -678,4 +799,509 @@ class ScultaBuilderAgent:
             "explanation": f"Created {n} watertight {shape} element(s) inside the {discipline} 3D sandbox.",
             "added_objects": added,
             "sculta_code": _objects_to_sculta(all_objs, "Custom 3D Sandbox Assembly"),
+        }
+
+    @staticmethod
+    def _sanitize_bounds(raw_min: Any, raw_max: Any) -> tuple[List[float], List[float]]:
+        mn = [float(x) for x in raw_min[:3]] if isinstance(raw_min, list) and len(raw_min) >= 3 else [0.0, 0.0, 0.0]
+        mx = [float(x) for x in raw_max[:3]] if isinstance(raw_max, list) and len(raw_max) >= 3 else [1.0, 1.0, 1.0]
+        out_min = [round(min(mn[i], mx[i]), 3) for i in range(3)]
+        out_max = [round(max(min(mn[i], mx[i]) + 0.05, max(mn[i], mx[i])), 3) for i in range(3)]
+        return out_min, out_max
+
+    @classmethod
+    def _sanitize_object_spec(
+        cls,
+        spec: Dict[str, Any],
+        default_discipline: str,
+        idx: int,
+    ) -> Dict[str, Any]:
+        valid_shapes = {
+            "box",
+            "ibeam",
+            "gear",
+            "spring",
+            "cooling_tower",
+            "truss",
+            "sphere",
+            "cylinder",
+            "cone",
+            "torus",
+            "pipe",
+        }
+        valid_disc = {"structural", "civil", "electrical", "mechanical", "fire_protection"}
+        shape = spec.get("shape") if spec.get("shape") in valid_shapes else "box"
+        disc = spec.get("discipline") if spec.get("discipline") in valid_disc else default_discipline
+        mn, mx = cls._sanitize_bounds(spec.get("min_xyz"), spec.get("max_xyz"))
+        raw_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(spec.get("id") or f"AI_{shape.upper()}_{idx}"))[:40]
+        rec: Dict[str, Any] = {
+            "id": raw_id,
+            "name": str(spec.get("name") or f"Gemini {shape} #{idx}")[:64],
+            "shape": shape,
+            "discipline": disc,
+            "category": str(spec.get("category") or ("chw_pipe" if shape == "pipe" else "equipment")),
+            "min_xyz": mn,
+            "max_xyz": mx,
+            "op": "cut" if spec.get("op") == "cut" else "solid",
+            "color": str(spec.get("color") or "#38bdf8"),
+            "sheet": "GEMINI-AGENT",
+            "code_ref": str(spec.get("code_ref") or "GEMINI-AUTONOMOUS")[:40],
+        }
+        if spec.get("material_type"):
+            rec["material_type"] = str(spec["material_type"])
+        if spec.get("body_type") in ("static", "dynamic"):
+            rec["body_type"] = str(spec["body_type"])
+        return rec
+
+    def _run_physics_and_clash_audit(
+        self,
+        objects: List[Dict[str, Any]],
+        *,
+        environment: str,
+        solver_profile: str,
+        env_overrides: Optional[Dict[str, Any]],
+        steps: int,
+        session_id: str,
+    ) -> Dict[str, Any]:
+        starts: Dict[str, float] = {}
+        for o in objects:
+            if "min_xyz" in o and "max_xyz" in o:
+                starts[o["id"]] = 0.5 * (float(o["min_xyz"][1]) + float(o["max_xyz"][1]))
+
+        phys = simulate_physics_steps(
+            objects,
+            environment=environment,
+            steps=max(30, min(360, int(steps))),
+            solver_profile=solver_profile,
+            env_overrides=env_overrides,
+        )
+        clash = detect_3d_clashes(objects)
+
+        sculta_code = _objects_to_sculta(objects, f"Autonomous CAD ({environment})")
+        sculta_res: Optional[ScultaRunResult] = None
+        if self.sculta.is_available and objects:
+            try:
+                sculta_res = self.sculta.eval_script(
+                    sculta_code,
+                    session_id=session_id,
+                    strict=True,
+                    critique=True,
+                    scene=True,
+                )
+            except Exception:
+                sculta_res = None
+
+        issues: List[str] = []
+        diag_bodies: List[Dict[str, Any]] = []
+        env_cfg = ENVIRONMENT_PRESETS.get(environment, ENVIRONMENT_PRESETS["earth"])
+        water_level = float((env_overrides or {}).get("water_level", env_cfg["water_level"]))
+
+        for b in phys.get("bodies", []):
+            bid = b["id"]
+            start_y = starts.get(bid, 0.5 * (b["min_xyz"][1] + b["max_xyz"][1]))
+            end_y = 0.5 * (b["min_xyz"][1] + b["max_xyz"][1])
+            dy = round(end_y - start_y, 3)
+            status = "STABLE"
+            if not b.get("is_static"):
+                if water_level > 0 and b["max_xyz"][1] < water_level and dy < -0.15:
+                    status = "SINKING"
+                    issues.append(f"{b['name']} ({bid}) sank underwater (dy={dy}m).")
+                elif dy < -0.25:
+                    status = "UNSUPPORTED_FALL"
+                    issues.append(f"{b['name']} ({bid}) dropped {dy}m under gravity without structural support.")
+                if float(b.get("bearing_kpa") or 0.0) > 500.0:
+                    issues.append(f"{b['name']} ({bid}) bearing stress {b['bearing_kpa']} kPa > 500 kPa.")
+            diag_bodies.append({**b, "delta_y_m": dy, "status": status})
+
+        if not clash.get("clash_free", True):
+            for c in clash.get("hard_clashes", [])[:5]:
+                issues.append(f"Hard clash: {c['element_a']} vs {c['element_b']}")
+
+        overall_pass = bool(clash.get("clash_free", True)) and len(issues) == 0
+        return {
+            "overall_pass": overall_pass,
+            "environment": environment,
+            "steps": phys["steps"],
+            "sim_time_sec": phys["sim_time_sec"],
+            "clash_report": clash,
+            "physics_report": {**phys, "bodies": diag_bodies},
+            "sculta_code": sculta_code,
+            "sculta_result": sculta_res,
+            "issues": issues,
+        }
+
+    def build_and_simulate(
+        self,
+        *,
+        prompt: str,
+        discipline: str = "mechanical",
+        existing_objects: Optional[List[Dict[str, Any]]] = None,
+        mode: str = "append",
+        environment: str = "earth",
+        solver_profile: str = "unreal_chaos",
+        env_overrides: Optional[Dict[str, Any]] = None,
+        model_override: Optional[str] = None,
+        api_key_override: Optional[str] = None,
+        max_turns: int = 7,
+        session_id: str = "studio-gemini-agent",
+    ) -> Dict[str, Any]:
+        """Autonomous closed-loop Build -> Simulate -> Inspect -> Repair agent via Gemini Interactions API."""
+        workspace: List[Dict[str, Any]] = [] if mode == "replace" else [dict(o) for o in (existing_objects or [])]
+        added_ids: set[str] = set()
+        modified_ids: set[str] = set()
+        trace: List[Dict[str, Any]] = []
+        active_env = environment if environment in ENVIRONMENT_PRESETS else "earth"
+        last_audit: Optional[Dict[str, Any]] = None
+        used_llm = False
+        final_message = ""
+        usage_totals = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0}
+
+        memory_brief = ""
+        if self.graph_tools is not None:
+            insight = self.graph_tools.insight_forge(prompt[:200], task_requirement=prompt)
+            if insight.semantic_facts:
+                memory_brief = "\n".join(insight.semantic_facts[:5])
+
+        def _exec_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal workspace, active_env, last_audit
+            if name == "inspect_scene":
+                clash = detect_3d_clashes(workspace)
+                return {
+                    "environment": active_env,
+                    "discipline": discipline,
+                    "object_count": len(workspace),
+                    "clash_free": clash.get("clash_free", True),
+                    "hard_clashes": clash.get("hard_clashes", []),
+                    "objects": [
+                        {
+                            "id": o["id"],
+                            "name": o["name"],
+                            "shape": o.get("shape", "box"),
+                            "discipline": o.get("discipline"),
+                            "min_xyz": o.get("min_xyz"),
+                            "max_xyz": o.get("max_xyz"),
+                        }
+                        for o in workspace[:35]
+                    ],
+                }
+            if name == "create_objects":
+                if args.get("replace_existing"):
+                    workspace = []
+                    added_ids.clear()
+                existing_ids = {o["id"] for o in workspace}
+                created_ids: List[str] = []
+                for idx, spec in enumerate(args.get("objects") or [], start=len(workspace) + 1):
+                    if not isinstance(spec, dict):
+                        continue
+                    obj = self._sanitize_object_spec(spec, discipline, idx)
+                    while obj["id"] in existing_ids:
+                        obj["id"] = f"{obj['id']}_n"
+                    existing_ids.add(obj["id"])
+                    workspace.append(obj)
+                    added_ids.add(obj["id"])
+                    created_ids.append(obj["id"])
+                return {"ok": True, "created_count": len(created_ids), "created_ids": created_ids}
+            if name == "modify_object":
+                tid = str(args.get("id") or "")
+                for i, cur in enumerate(workspace):
+                    if cur["id"] == tid:
+                        mn, mx = self._sanitize_bounds(args.get("min_xyz") or cur["min_xyz"], args.get("max_xyz") or cur["max_xyz"])
+                        upd = {**cur, "min_xyz": mn, "max_xyz": mx}
+                        for k in ("name", "material_type", "body_type", "shape", "op"):
+                            if args.get(k) is not None:
+                                upd[k] = args[k]
+                        workspace[i] = upd
+                        modified_ids.add(tid)
+                        return {"ok": True, "updated_id": tid}
+                return {"ok": False, "error": f"Object '{tid}' not found"}
+            if name == "delete_object":
+                ids = {str(x) for x in (args.get("ids") or [])}
+                before = len(workspace)
+                workspace = [o for o in workspace if o["id"] not in ids]
+                added_ids.difference_update(ids)
+                return {"ok": True, "deleted_count": before - len(workspace)}
+            if name == "simulate_and_verify":
+                if args.get("environment") in ENVIRONMENT_PRESETS:
+                    active_env = str(args["environment"])
+                last_audit = self._run_physics_and_clash_audit(
+                    workspace,
+                    environment=active_env,
+                    solver_profile=solver_profile,
+                    env_overrides=env_overrides,
+                    steps=int(args.get("steps") or 120),
+                    session_id=session_id,
+                )
+                return {
+                    "overall_pass": last_audit["overall_pass"],
+                    "environment": active_env,
+                    "hard_clash_count": last_audit["clash_report"].get("hard_clash_count", 0),
+                    "hard_clashes": last_audit["clash_report"].get("hard_clashes", [])[:5],
+                    "max_bearing_pressure_kpa": last_audit["physics_report"]["max_bearing_pressure_kpa"],
+                    "issues": last_audit["issues"],
+                    "bodies": last_audit["physics_report"]["bodies"][:15],
+                }
+            return {"ok": False, "error": f"Unknown tool: {name}"}
+
+        # 1. Try Gemini Interactions API loop if model supports `create_interaction`
+        can_gemini = hasattr(self.model, "create_interaction") and (
+            (api_key_override and api_key_override.strip())
+            or (self.model.provider_name == "gemini" and getattr(self.model, "api_key", "") not in ("", "ple-proxy-token"))
+        )
+        if can_gemini and self.model is not None:
+            try:
+                user_msg = (
+                    f"MISSION: {prompt}\n"
+                    f"Discipline: {discipline} | Mode: {mode} | Environment: {active_env}\n"
+                    f"Initial Objects: {len(workspace)}\n"
+                    f"Graph Memory:\n{memory_brief}"
+                )
+                inter = self.model.create_interaction(  # type: ignore[attr-defined]
+                    input_payload=user_msg,
+                    model_override=model_override,
+                    system_instruction=_AUTONOMOUS_SYSTEM_INSTRUCTION,
+                    tools=_AUTONOMOUS_AGENT_TOOLS,
+                    api_key_override=api_key_override,
+                )
+                used_llm = True
+
+                def _acc_usage(obj: Any) -> None:
+                    u = getattr(obj, "usage", None)
+                    if u is not None:
+                        usage_totals["input_tokens"] += int(getattr(u, "total_input_tokens", 0) or 0)
+                        usage_totals["output_tokens"] += int(getattr(u, "total_output_tokens", 0) or 0)
+                        usage_totals["cached_tokens"] += int(getattr(u, "total_cached_tokens", 0) or 0)
+
+                _acc_usage(inter)
+                for turn in range(1, max_turns + 1):
+                    steps = list(getattr(inter, "steps", None) or [])
+                    executed = {getattr(s, "call_id", None) for s in steps if getattr(s, "type", "") == "function_result"}
+                    pending = [
+                        s
+                        for s in steps
+                        if getattr(s, "type", "") == "function_call" and getattr(s, "id", None) not in executed
+                    ]
+                    if not pending:
+                        final_message = str(getattr(inter, "output_text", "") or "").strip()
+                        if final_message:
+                            trace.append(
+                                {
+                                    "turn": turn,
+                                    "tool": "gemini_final_summary",
+                                    "ok": last_audit["overall_pass"] if last_audit else True,
+                                    "summary": final_message[:260],
+                                }
+                            )
+                        break
+
+                    fn_results: List[Dict[str, Any]] = []
+                    for fc in pending:
+                        fc_args = dict(getattr(fc, "arguments", None) or {})
+                        obs = _exec_tool(str(fc.name), fc_args)
+                        trace.append(
+                            {
+                                "turn": turn,
+                                "tool": str(fc.name),
+                                "ok": obs.get("ok", True) is not False and obs.get("overall_pass", True) is not False,
+                                "summary": (
+                                    f"Clashes={obs.get('hard_clash_count')}, Pass={obs.get('overall_pass')}"
+                                    if fc.name == "simulate_and_verify"
+                                    else json.dumps(obs, default=str)[:160]
+                                ),
+                            }
+                        )
+                        fn_results.append(
+                            {
+                                "type": "function_result",
+                                "name": str(fc.name),
+                                "call_id": str(fc.id),
+                                "result": [{"type": "text", "text": json.dumps(obs, default=str)}],
+                            }
+                        )
+
+                    if turn == max_turns:
+                        break
+
+                    inter = self.model.create_interaction(  # type: ignore[attr-defined]
+                        input_payload=fn_results,
+                        model_override=model_override,
+                        system_instruction=_AUTONOMOUS_SYSTEM_INSTRUCTION,
+                        tools=_AUTONOMOUS_AGENT_TOOLS,
+                        previous_interaction_id=getattr(inter, "id", None),
+                        api_key_override=api_key_override,
+                    )
+                    _acc_usage(inter)
+            except Exception as exc:
+                trace.append(
+                    {
+                        "turn": len(trace) + 1,
+                        "tool": "gemini_api_fallback",
+                        "ok": False,
+                        "summary": f"Fallback after Gemini error: {str(exc)[:140]}",
+                    }
+                )
+                used_llm = False
+
+        # 2. Deterministic closed-loop Create -> Simulate -> Repair -> Re-Simulate fallback
+        if not used_llm:
+            plan = self._deterministic_synthesize(prompt=prompt, discipline=discipline, existing_objects=workspace)
+            init_objs = [self._sanitize_object_spec(o, discipline, idx + 1) for idx, o in enumerate(plan.get("added_objects") or [])]
+            r1 = _exec_tool("create_objects", {"objects": init_objs, "replace_existing": mode == "replace"})
+            trace.append(
+                {
+                    "turn": len(trace) + 1,
+                    "tool": "create_objects",
+                    "ok": True,
+                    "summary": f"Synthesized {r1['created_count']} initial object(s).",
+                }
+            )
+            sim1 = _exec_tool("simulate_and_verify", {"steps": 120, "environment": active_env})
+            trace.append(
+                {
+                    "turn": len(trace) + 1,
+                    "tool": "simulate_and_verify",
+                    "ok": sim1["overall_pass"],
+                    "summary": f"Clashes={sim1['hard_clash_count']}, MaxBearing={sim1['max_bearing_pressure_kpa']}kPa, Pass={sim1['overall_pass']}",
+                }
+            )
+
+            if not sim1["overall_pass"]:
+                repairs: List[str] = []
+                for c in sim1.get("hard_clashes") or []:
+                    target = next((o for o in workspace if o["name"] in (c["element_a"], c["element_b"])), None)
+                    if target:
+                        dy_shift = float(c["overlap_xyz_m"][1]) + 0.12
+                        _exec_tool(
+                            "modify_object",
+                            {
+                                "id": target["id"],
+                                "min_xyz": [target["min_xyz"][0], target["min_xyz"][1] - dy_shift, target["min_xyz"][2]],
+                                "max_xyz": [target["max_xyz"][0], target["max_xyz"][1] - dy_shift, target["max_xyz"][2]],
+                            },
+                        )
+                        repairs.append(f"rerouted {target['id']}")
+                for diag in sim1.get("bodies") or []:
+                    if diag.get("status") == "SINKING":
+                        obj = next((o for o in workspace if o["id"] == diag["id"]), None)
+                        if obj:
+                            _exec_tool(
+                                "create_objects",
+                                {
+                                    "objects": [
+                                        {
+                                            "id": f"PONTOON_{obj['id']}",
+                                            "name": f"Timber Pontoon ({obj['id']})",
+                                            "shape": "box",
+                                            "discipline": "civil",
+                                            "category": "pontoon",
+                                            "material_type": "wood",
+                                            "body_type": "dynamic",
+                                            "min_xyz": [obj["min_xyz"][0] - 0.3, obj["min_xyz"][1] - 0.45, obj["min_xyz"][2] - 0.3],
+                                            "max_xyz": [obj["max_xyz"][0] + 0.3, obj["min_xyz"][1] - 0.02, obj["max_xyz"][2] + 0.3],
+                                        }
+                                    ]
+                                },
+                            )
+                            repairs.append(f"pontoon under {obj['id']}")
+                    elif diag.get("status") == "UNSUPPORTED_FALL":
+                        obj = next((o for o in workspace if o["id"] == diag["id"]), None)
+                        if obj and obj["min_xyz"][1] > 0.05:
+                            _exec_tool(
+                                "create_objects",
+                                {
+                                    "objects": [
+                                        {
+                                            "id": f"PED_{obj['id']}",
+                                            "name": f"Concrete Support Pedestal ({obj['id']})",
+                                            "shape": "box",
+                                            "discipline": "civil",
+                                            "category": "footing",
+                                            "material_type": "concrete",
+                                            "body_type": "static",
+                                            "min_xyz": [obj["min_xyz"][0] - 0.2, 0.0, obj["min_xyz"][2] - 0.2],
+                                            "max_xyz": [obj["max_xyz"][0] + 0.2, obj["min_xyz"][1] - 0.01, obj["max_xyz"][2] + 0.2],
+                                        }
+                                    ]
+                                },
+                            )
+                            repairs.append(f"pedestal under {obj['id']}")
+                if repairs:
+                    trace.append(
+                        {
+                            "turn": len(trace) + 1,
+                            "tool": "autonomous_repair",
+                            "ok": True,
+                            "summary": "Repairs: " + ", ".join(repairs),
+                        }
+                    )
+                    sim2 = _exec_tool("simulate_and_verify", {"steps": 120, "environment": active_env})
+                    trace.append(
+                        {
+                            "turn": len(trace) + 1,
+                            "tool": "simulate_and_verify",
+                            "ok": sim2["overall_pass"],
+                            "summary": f"Post-repair verify -> Clashes={sim2['hard_clash_count']}, Pass={sim2['overall_pass']}",
+                        }
+                    )
+            final_message = plan.get("explanation") or f"Synthesized & simulated {len(added_ids)} new 3D object(s)."
+
+        if last_audit is None:
+            last_audit = self._run_physics_and_clash_audit(
+                workspace,
+                environment=active_env,
+                solver_profile=solver_profile,
+                env_overrides=env_overrides,
+                steps=120,
+                session_id=session_id,
+            )
+
+        added_objects = [o for o in workspace if o["id"] in added_ids]
+        sculta_res = last_audit.get("sculta_result")
+        urls = (
+            {k: f"/api/sculta/artifact/{sculta_res.run_id}/{fname}" for k, fname in sculta_res.artifacts.items()}
+            if sculta_res is not None
+            else {}
+        )
+
+        if self.updater is not None:
+            self.updater.record_observation(
+                action_type="AGENT_GEMINI_BUILD_SIM",
+                source_ref="ScultaBuilderAgent.build_and_simulate",
+                discipline=discipline,
+                content=(
+                    f"Prompt: {prompt} -> Added {len(added_objects)}, Modified {len(modified_ids)}, "
+                    f"env={active_env}, overall_pass={last_audit['overall_pass']}"
+                ),
+            )
+            self.updater.flush_now()
+
+        if self.audit is not None:
+            self.audit.record(
+                session_id=session_id,
+                event_type="cad_agent_build_and_simulate",
+                payload={
+                    "prompt": prompt[:240],
+                    "used_llm": used_llm,
+                    "added_count": len(added_objects),
+                    "overall_pass": last_audit["overall_pass"],
+                    "turns": len(trace),
+                },
+            )
+
+        return {
+            "ok": True,
+            "used_llm": used_llm,
+            "model": model_override or (self.model.model_id if self.model and used_llm else "closed-loop-local-solver"),
+            "environment": active_env,
+            "mode": mode,
+            "agent_message": final_message or f"Verified {len(added_objects)} new object(s), overall_pass={last_audit['overall_pass']}.",
+            "added_objects": added_objects,
+            "modified_ids": sorted(modified_ids),
+            "objects": workspace,
+            "sculta_code": last_audit["sculta_code"],
+            "sculta_result": {**sculta_res.to_dict(), "urls": urls} if sculta_res else None,
+            "clash_report": last_audit["clash_report"],
+            "physics_report": last_audit["physics_report"],
+            "overall_pass": last_audit["overall_pass"],
+            "trace": trace,
+            "usage": usage_totals,
         }

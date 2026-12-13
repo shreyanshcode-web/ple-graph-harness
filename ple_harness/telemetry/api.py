@@ -126,7 +126,7 @@ def start_telemetry_server(
             self.send_header("Content-Type", content_type)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-PLE-Token")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-PLE-Token, X-Gemini-Api-Key")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -150,6 +150,19 @@ def start_telemetry_server(
                 return
             if self.path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "ple-graph-harness"})
+            elif self.path == "/api/gemini-agent":
+                import os
+
+                has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "service": "ple-graph-harness-gemini-agent",
+                        "server_key_configured": has_key,
+                        "default_model": "gemini-4-hydrogen",
+                    },
+                )
             elif self.path == "/api/state":
                 self._send_json(HTTPStatus.OK, state_store.snapshot())
             elif self.path == "/api/graph":
@@ -289,6 +302,48 @@ def start_telemetry_server(
                     self._send_json(HTTPStatus.OK, sim_res)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if self.path == "/api/gemini-agent":
+                if cad_agent is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ScultaBuilderAgent unavailable"})
+                    return
+                prompt = str(payload.get("prompt") or "").strip()
+                if not prompt:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
+                    return
+                header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
+                try:
+                    res = cad_agent.build_and_simulate(
+                        prompt=prompt,
+                        discipline=str(payload.get("discipline") or "mechanical"),
+                        existing_objects=payload.get("objects") or [],
+                        mode=str(payload.get("mode") or "append"),
+                        environment=str(payload.get("environment") or "earth"),
+                        solver_profile=str(payload.get("solver_profile") or "unreal_chaos"),
+                        env_overrides=payload.get("env_overrides"),
+                        model_override=str(payload.get("model") or "").strip() or None,
+                        api_key_override=header_key,
+                        max_turns=int(payload.get("max_turns") or 7),
+                        session_id=str(payload.get("session_id") or "studio-gemini-agent"),
+                    )
+                    state_store.push_event(
+                        "gemini_agent_solve",
+                        f"Gemini 3D Agent: {res.get('agent_message', '')[:120]}",
+                    )
+                    with state_store._lock:
+                        if res.get("clash_report"):
+                            state_store.clash_report = res["clash_report"]
+                        if res.get("objects"):
+                            state_store.bim_scene = {
+                                "scene_id": "studio-gemini-agent",
+                                "title": f"Autonomous Gemini 3D Sandbox ({payload.get('discipline', 'mechanical')})",
+                                "units": "meters",
+                                "elements": res["objects"],
+                            }
+                    self._send_json(HTTPStatus.OK, res)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": SecurityGuard.redact_secrets(str(exc))})
                 return
 
             if self.path == "/api/sculta/agent":

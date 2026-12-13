@@ -195,6 +195,54 @@ class GeminiProvider(ModelProvider):
     def provider_name(self) -> str:
         return "gemini"
 
+    def get_genai_client(self, *, api_key_override: Optional[str] = None) -> Any:
+        """Return official `google.genai.Client` configured for Interactions API (v1)."""
+        from google import genai
+
+        key = (api_key_override or self.api_key or "").strip()
+        if not key or key == "ple-proxy-token":
+            key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or key
+        kwargs: Dict[str, Any] = {"api_key": key}
+        if self.base_url and self.base_url != "https://generativelanguage.googleapis.com":
+            kwargs["http_options"] = {"base_url": self.base_url}
+        return genai.Client(**kwargs)
+
+    def create_interaction(
+        self,
+        *,
+        input_payload: Any,
+        model_override: Optional[str] = None,
+        system_instruction: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        previous_interaction_id: Optional[str] = None,
+        max_output_tokens: Optional[int] = 4096,
+        api_key_override: Optional[str] = None,
+    ) -> Any:
+        """Invoke Gemini Interactions API (`client.interactions.create`) for stateful agent loops."""
+        client = self.get_genai_client(api_key_override=api_key_override)
+        clean_model = (model_override or self.model_id).removeprefix("google-cloud/").removeprefix("models/")
+        params: Dict[str, Any] = {
+            "model": clean_model,
+            "input": input_payload,
+        }
+        if system_instruction:
+            params["system_instruction"] = system_instruction
+        if tools:
+            params["tools"] = tools
+        if previous_interaction_id:
+            params["previous_interaction_id"] = previous_interaction_id
+        if max_output_tokens is not None:
+            params["generation_config"] = {"max_output_tokens": max_output_tokens}
+
+        interaction = client.interactions.create(**params)
+        usage = getattr(interaction, "usage", None)
+        if usage is not None:
+            in_tok = int(getattr(usage, "total_input_tokens", None) or 0)
+            out_tok = int(getattr(usage, "total_output_tokens", None) or 0)
+            cached_tok = int(getattr(usage, "total_cached_tokens", None) or 0)
+            self.usage.add(in_tok, out_tok, cache_read=cached_tok)
+        return interaction
+
     def _send_chat(
         self,
         messages: List[Dict[str, str]],

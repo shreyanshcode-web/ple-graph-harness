@@ -179,7 +179,7 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_http, finish.\n"
+        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -716,6 +716,26 @@ class PLEEngineeringAgent:
                     unit=str(args.get("unit", "m")),
                 )
                 return res.to_dict()
+            if action == "cad_build_and_simulate":
+                res = self.cad_agent.build_and_simulate(
+                    prompt=str(args.get("prompt") or "Create and verify 3D engineering assembly"),
+                    discipline=str(args.get("discipline") or "mechanical"),
+                    existing_objects=args.get("objects") or bim_elements,
+                    mode=str(args.get("mode") or "append"),
+                    environment=str(args.get("environment") or "earth"),
+                    session_id=self.session_id,
+                )
+                if isinstance(res.get("objects"), list):
+                    bim_elements[:] = res["objects"]
+                self._sync_telemetry(bim_elements)
+                return {
+                    "ok": res.get("ok"),
+                    "overall_pass": res.get("overall_pass"),
+                    "agent_message": res.get("agent_message"),
+                    "added_count": len(res.get("added_objects") or []),
+                    "clash_report": res.get("clash_report"),
+                    "trace": res.get("trace"),
+                }
             if action == "unit_convert":
                 return convert_unit(float(args["value"]), str(args["from_unit"]), str(args["to_unit"]))
             if action == "footing_check":
