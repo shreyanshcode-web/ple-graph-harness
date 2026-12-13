@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..engineering.cad_understanding import (
+    deep_parse_dxf,
+    deep_parse_glb,
+    deep_parse_ifc_step,
+    deep_parse_obj,
+    deep_parse_sculta_source,
+    deep_parse_stl,
+    encode_cad_context_for_model,
+)
 from ..engineering.physics_sim import ENVIRONMENT_PRESETS, simulate_physics_steps
 from ..engineering.sculta_engine import SCULTA_DISCIPLINE_TEMPLATES
 from ..engineering.solvers import detect_3d_clashes
+from ..rl import CADRLPolicyEngine, KAGGLE_PRETRAINED_MODELS, compute_cad_rl_reward
 from ..security.sandbox import SecurityGuard
 
 
@@ -112,6 +124,7 @@ def start_telemetry_server(
     vector_store: Any = None,
     api_cache: Any = None,
     graph: Any = None,
+    rl_policy: Any = None,
     auth_token: Optional[str] = None,
 ) -> ThreadingHTTPServer:
     """Start non-blocking HTTP telemetry & MCP API server in a daemon thread."""
@@ -260,6 +273,18 @@ def start_telemetry_server(
                 )
             elif self.path == "/api/physics/presets":
                 self._send_json(HTTPStatus.OK, ENVIRONMENT_PRESETS)
+            elif self.path == "/api/rl/status":
+                pol = rl_policy or (getattr(cad_agent, "rl_policy", None) if cad_agent is not None else None) or CADRLPolicyEngine()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "policy": pol.training_metrics,
+                        "kaggle_models": KAGGLE_PRETRAINED_MODELS,
+                        "kaggle_dataset": "shreyanshsingh7777/ple-cad-rl-corpus",
+                        "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+                    },
+                )
             elif self.path == "/api/sculta/templates":
                 self._send_json(
                     HTTPStatus.OK,
@@ -630,6 +655,8 @@ def start_telemetry_server(
                     "vector_semantic_search",
                     "clash_detect_3d",
                     "model_memory_summary",
+                    "cad_deep_inspect",
+                    "rl_policy_optimize",
                 }
                 if method == "tools/list" or (method == "tools/call" and tool_name in readonly_mcp_tools):
                     args_dict = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
@@ -646,6 +673,128 @@ def start_telemetry_server(
                     resp = mcp_server.handle_rpc(payload)
                     self._sync_telemetry_counters()
                     self._send_json(HTTPStatus.OK, resp or {"ok": True})
+                return
+
+            if self.path == "/api/cad/understand":
+                fname = str(payload.get("filename") or "model.ifc")
+                ext = Path(fname).suffix.lower().lstrip(".") or str(payload.get("format") or "ifc").lower()
+                raw_b64 = payload.get("content_b64")
+                raw_bytes = base64.b64decode(raw_b64) if isinstance(raw_b64, str) and raw_b64 else str(payload.get("content") or "").encode("utf-8")
+                text_str = raw_bytes.decode("utf-8", errors="replace")
+                env_name = str(payload.get("environment") or "earth")
+                pol = rl_policy or (getattr(cad_agent, "rl_policy", None) if cad_agent is not None else None) or CADRLPolicyEngine()
+                model_req = str(payload.get("model_api") or state_store.model_api or "google-cloud/gemini-4-hydrogen")
+
+                def _analyze_cad() -> Dict[str, Any]:
+                    if ext == "dxf":
+                        parsed = deep_parse_dxf(text_str, fname)
+                    elif ext in ("ifc", "step", "stp"):
+                        parsed = deep_parse_ifc_step(text_str, fname)
+                    elif ext == "stl":
+                        parsed = deep_parse_stl(raw_bytes, fname)
+                    elif ext == "obj":
+                        parsed = deep_parse_obj(text_str, fname)
+                    elif ext == "glb":
+                        parsed = deep_parse_glb(raw_bytes, fname)
+                    elif ext == "sculta":
+                        parsed = deep_parse_sculta_source(text_str, fname)
+                    else:
+                        try:
+                            jobj = json.loads(text_str)
+                            els = jobj.get("elements", []) if isinstance(jobj, dict) else (jobj if isinstance(jobj, list) else [])
+                            parsed = {"source": fname, "format": ext, "bim_elements": els}
+                        except Exception:
+                            parsed = {"source": fname, "format": ext, "bim_elements": [], "raw_preview": text_str[:2000]}
+
+                    els = parsed.get("bim_elements") or []
+                    clashes = detect_3d_clashes(els) if els else {"clash_free": True, "hard_clash_count": 0, "hard_clashes": []}
+                    card = encode_cad_context_for_model(
+                        bim_elements=els,
+                        clash_report=clashes,
+                        codes_detected=parsed.get("codes_detected"),
+                        units_detected=parsed.get("units_detected"),
+                    )
+                    rl_rec = pol.recommend_action(
+                        bim_elements=els,
+                        clash_report=clashes,
+                        file_kinds=[ext],
+                        units_detected=parsed.get("units_detected"),
+                        codes_detected=parsed.get("codes_detected"),
+                        instruction=str(payload.get("prompt") or card[:400]),
+                        environment=env_name,
+                        top_n=4,
+                    )
+                    if vector_store is not None:
+                        vector_store.upsert(
+                            f"CAD Parse {fname} ({ext}): {card[:900]}",
+                            model_api=model_req,
+                            namespace="cad_understanding",
+                            discipline=els[0].get("discipline", "structural") if els else "mechanical",
+                            source_ref=fname,
+                        )
+                    return {
+                        "ok": True,
+                        "parsed": parsed,
+                        "bim_elements": els,
+                        "clash_report": clashes,
+                        "model_context_card": card,
+                        "rl_recommendation": rl_rec,
+                    }
+
+                out, hdrs = self._cached_post(
+                    "cad_understand",
+                    {"filename": fname, "format": ext, "len": len(raw_bytes), "head": text_str[:300], "environment": env_name},
+                    _analyze_cad,
+                    model_api=model_req,
+                    bypass_cache=bool(payload.get("bypass_cache")),
+                )
+                if out.get("bim_elements"):
+                    state_store.update(
+                        bim_scene={
+                            "scene_id": f"cad-{fname}",
+                            "title": f"Uploaded CAD: {fname}",
+                            "units": "meters",
+                            "elements": out["bim_elements"],
+                        }
+                    )
+                self._send_json(HTTPStatus.OK, out, extra_headers=hdrs)
+                return
+
+            if self.path == "/api/rl/recommend":
+                pol = rl_policy or (getattr(cad_agent, "rl_policy", None) if cad_agent is not None else None) or CADRLPolicyEngine()
+                els = payload.get("elements") or []
+                env_name = str(payload.get("environment") or "earth")
+                instr = str(payload.get("prompt") or payload.get("instruction") or "")
+                model_req = str(payload.get("model_api") or state_store.model_api or "global")
+                res, hdrs = self._cached_post(
+                    "rl_recommend",
+                    {"elements": els, "environment": env_name, "instruction": instr, "apply": bool(payload.get("apply"))},
+                    lambda: {
+                        "ok": True,
+                        **pol.recommend_action(
+                            bim_elements=els,
+                            instruction=instr,
+                            environment=env_name,
+                            top_n=int(payload.get("top_n") or 4),
+                        ),
+                        "baseline_reward": compute_cad_rl_reward(candidate_objects=els, environment=env_name, prompt=instr),
+                    },
+                    model_api=model_req,
+                    bypass_cache=bool(payload.get("bypass_cache")),
+                )
+                self._send_json(HTTPStatus.OK, res, extra_headers=hdrs)
+                return
+
+            if self.path == "/api/rl/train":
+                pol = rl_policy or (getattr(cad_agent, "rl_policy", None) if cad_agent is not None else None) or CADRLPolicyEngine()
+                metrics = pol.train_grpo(
+                    corpus_count=int(payload.get("corpus_count") or 150),
+                    epochs=int(payload.get("epochs") or 48),
+                    group_size=int(payload.get("group_size") or 4),
+                    lr=float(payload.get("lr") or 0.14),
+                )
+                ckpt = pol.save_checkpoint()
+                self._send_json(HTTPStatus.OK, {"ok": True, "metrics": metrics, "checkpoint": str(ckpt)})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {self.path}"})

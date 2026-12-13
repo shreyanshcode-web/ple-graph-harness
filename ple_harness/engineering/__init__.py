@@ -1,6 +1,16 @@
 """Engineering parsers, quantitative solvers, and pre-submission verifiers."""
 
 from .cad_agent import ScultaBuilderAgent
+from .cad_understanding import (
+    deep_parse_dxf,
+    deep_parse_glb,
+    deep_parse_ifc_step,
+    deep_parse_obj,
+    deep_parse_sculta_source,
+    deep_parse_stl,
+    encode_cad_context_for_model,
+    extract_cad_state_features,
+)
 from .parsers import ParsedEngineeringFile, parse_dxf_ascii, parse_engineering_file, parse_ifc_step, read_text_auto
 from .physics_sim import ENVIRONMENT_PRESETS, MATERIAL_DENSITIES_KG_M3, simulate_physics_steps
 from .sculta_engine import (
@@ -33,7 +43,15 @@ __all__ = [
     "check_cooling_tower_npv",
     "check_footing_bearing_and_settlement",
     "convert_unit",
+    "deep_parse_dxf",
+    "deep_parse_glb",
+    "deep_parse_ifc_step",
+    "deep_parse_obj",
+    "deep_parse_sculta_source",
+    "deep_parse_stl",
     "detect_3d_clashes",
+    "encode_cad_context_for_model",
+    "extract_cad_state_features",
     "parse_dxf_ascii",
     "parse_engineering_file",
     "parse_ifc_step",

@@ -10,6 +10,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .cad_understanding import (
+    _CODE_PATTERNS,
+    _REVISION_RE,
+    _UNIT_TAG_RE,
+    deep_parse_dxf,
+    deep_parse_glb,
+    deep_parse_ifc_step,
+    deep_parse_obj,
+    deep_parse_sculta_source,
+    deep_parse_stl,
+)
+
 
 @dataclass
 class ParsedEngineeringFile:
@@ -151,37 +163,113 @@ def parse_ifc_step(text: str, source_name: str) -> Dict[str, Any]:
     }
 
 
+def _extract_doc_signals(text: str) -> Dict[str, List[str]]:
+    codes = sorted({m.group(0).upper() for m in _CODE_PATTERNS.finditer(text or "")})
+    units = sorted({m.group(2) for m in _UNIT_TAG_RE.finditer(text or "")})
+    revs = sorted({m.group(0) for m in _REVISION_RE.finditer(text or "")})
+    return {"codes_detected": codes[:25], "units_detected": units[:25], "revision_tags": revs[:15]}
+
+
 def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngineeringFile:
-    """Parse any engineering project file into clean text + structured metadata."""
+    """Parse any engineering or 3D CAD file into clean text, metadata, and canonical BIM boxes."""
     suffix = path.suffix.lower()
     rel_name = path.name
 
     if suffix == ".pdf":
         text = parse_pdf_text(path)[:max_chars]
-        return ParsedEngineeringFile(path=str(path), kind="pdf", text_summary=text)
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="pdf",
+            text_summary=text,
+            structured=_extract_doc_signals(text),
+        )
+
+    if suffix == ".stl":
+        raw_bytes = path.read_bytes()
+        stl = deep_parse_stl(raw_bytes, rel_name)
+        summary = (
+            f"STL ({stl.get('encoding', 'bin')}) {rel_name}: tris={stl.get('triangle_count', 0)}, "
+            f"watertight={stl.get('watertight')}, vol={stl.get('volume_m3', 0)}m3, "
+            f"bounds={stl.get('min_xyz')}..{stl.get('max_xyz')}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="stl",
+            text_summary=summary,
+            structured=stl,
+            bim_elements=stl.get("bim_elements", []),
+        )
+
+    if suffix == ".glb":
+        raw_bytes = path.read_bytes()
+        glb = deep_parse_glb(raw_bytes, rel_name)
+        summary = (
+            f"GLB {rel_name}: valid={glb.get('valid')}, meshes={glb.get('mesh_count', 0)}, "
+            f"nodes={glb.get('node_count', 0)}, elements={len(glb.get('bim_elements', []))}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="glb",
+            text_summary=summary,
+            structured=glb,
+            bim_elements=glb.get("bim_elements", []),
+        )
 
     raw_text = read_text_auto(path)
 
     if suffix == ".dxf":
-        dxf = parse_dxf_ascii(raw_text, rel_name)
+        dxf = deep_parse_dxf(raw_text, rel_name)
         summary = (
-            f"DXF {rel_name}: layers={dxf['layers']}, "
-            f"entities={dxf['entity_counts']}, callouts={dxf['callouts'][:25]}"
-        )
-        return ParsedEngineeringFile(path=str(path), kind="dxf", text_summary=summary, structured=dxf)
-
-    if suffix == ".ifc":
-        ifc = parse_ifc_step(raw_text, rel_name)
-        summary = (
-            f"IFC ({ifc['schema']}) {rel_name}: counts={ifc['entity_counts']}, "
-            f"elements={len(ifc['elements'])}"
+            f"DXF {rel_name}: layers={dxf['layers']}, entities={dxf['entity_counts']}, "
+            f"codes={dxf['codes_detected']}, callouts={dxf['callouts'][:20]}"
         )
         return ParsedEngineeringFile(
             path=str(path),
-            kind="ifc",
+            kind="dxf",
+            text_summary=summary,
+            structured=dxf,
+            bim_elements=dxf.get("bim_elements", []),
+        )
+
+    if suffix in (".ifc", ".step", ".stp"):
+        ifc = deep_parse_ifc_step(raw_text, rel_name)
+        kind = "ifc" if suffix == ".ifc" else "step"
+        summary = (
+            f"{ifc['schema']} {rel_name} (scale={ifc['length_unit_scale_m']}m): counts={ifc['entity_counts']}, "
+            f"elements={len(ifc['elements'])}, clashes={ifc['clash_report'].get('hard_clash_count', 0)}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind=kind,
             text_summary=summary,
             structured=ifc,
-            bim_elements=ifc["elements"],
+            bim_elements=ifc.get("bim_elements", []),
+        )
+
+    if suffix == ".obj":
+        obj = deep_parse_obj(raw_text, rel_name)
+        summary = (
+            f"OBJ {rel_name}: verts={obj['vertex_count']}, faces={obj['face_count']}, groups={obj['groups']}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="obj",
+            text_summary=summary,
+            structured=obj,
+            bim_elements=obj.get("bim_elements", []),
+        )
+
+    if suffix == ".sculta":
+        sc = deep_parse_sculta_source(raw_text, rel_name)
+        summary = (
+            f"Sculta-Pipe {rel_name}: parts={sc['named_parts']}, syntax_clean={sc['syntax_clean']}, "
+            f"clears={sc['clearance_checks']}, cuts={sc['boolean_cuts']}\n{raw_text[:2000]}"
+        )
+        return ParsedEngineeringFile(
+            path=str(path),
+            kind="sculta",
+            text_summary=summary,
+            structured=sc,
         )
 
     if suffix == ".json":
@@ -189,11 +277,14 @@ def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngin
             obj = json.loads(raw_text)
             bim = obj.get("elements", []) if isinstance(obj, dict) and isinstance(obj.get("elements"), list) else []
             pretty = json.dumps(obj, indent=2)[:max_chars]
+            st = obj if isinstance(obj, dict) else {"items": obj}
+            if isinstance(st, dict):
+                st = {**st, **_extract_doc_signals(raw_text[:max_chars])}
             return ParsedEngineeringFile(
                 path=str(path),
                 kind="json",
                 text_summary=pretty,
-                structured=obj if isinstance(obj, dict) else {"items": obj},
+                structured=st,
                 bim_elements=bim,
             )
         except Exception:
@@ -202,11 +293,12 @@ def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngin
     if suffix == ".csv":
         rows = list(csv.reader(io.StringIO(raw_text)))
         preview = "\n".join(", ".join(r) for r in rows[:80])
+        st = {"row_count": len(rows), "headers": rows[0] if rows else [], **_extract_doc_signals(preview)}
         return ParsedEngineeringFile(
             path=str(path),
             kind="csv",
             text_summary=preview[:max_chars],
-            structured={"row_count": len(rows), "headers": rows[0] if rows else []},
+            structured=st,
         )
 
     if suffix in (".yaml", ".yml"):
@@ -214,11 +306,12 @@ def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngin
             import yaml
 
             parsed = yaml.safe_load(raw_text)
+            st = parsed if isinstance(parsed, dict) else {"data": parsed}
             return ParsedEngineeringFile(
                 path=str(path),
                 kind="yaml",
                 text_summary=raw_text[:max_chars],
-                structured=parsed if isinstance(parsed, dict) else {"data": parsed},
+                structured=st,
             )
         except Exception:
             pass
@@ -227,4 +320,5 @@ def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngin
         path=str(path),
         kind=suffix.lstrip(".") or "text",
         text_summary=raw_text[:max_chars],
+        structured=_extract_doc_signals(raw_text[:max_chars]),
     )

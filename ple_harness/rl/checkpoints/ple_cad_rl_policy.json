@@ -1,0 +1,57 @@
+{
+  "weights_file": "ple_cad_rl_policy.npz",
+  "sha256": "f981f279c255b1d917551dd3dc991c79354fa862fda089e663c7a52573eec41c",
+  "actions": [
+    "reroute_below_soffit",
+    "elevate_on_flood_plinth",
+    "add_seismic_isolators",
+    "upsize_structural_member",
+    "boolean_cut_penetration",
+    "verify_code_and_units",
+    "compile_sculta_watertight",
+    "direct_solver_finalize"
+  ],
+  "state_dim": 32,
+  "hidden_dim": 64,
+  "trained": true,
+  "algorithm": "GRPO (Group Relative Policy Optimization)",
+  "kaggle_base_model": "google/gemma-4/Transformers/gemma-4-e2b-it",
+  "epochs": 64,
+  "group_size": 4,
+  "train_samples": 144,
+  "eval_samples": 36,
+  "pre_accuracy": 0.0,
+  "post_accuracy": 1.0,
+  "accuracy_gain": 1.0,
+  "mean_reward_pre": 0.7471,
+  "mean_reward_post": 0.9954,
+  "reward_gain": 0.2483,
+  "trained_at": "2026-12-13T13:50:48.381622+00:00",
+  "history": [
+    {
+      "epoch": 1,
+      "eval_accuracy": 0.1944,
+      "mean_reward": 0.8633
+    },
+    {
+      "epoch": 16,
+      "eval_accuracy": 0.8056,
+      "mean_reward": 0.9953
+    },
+    {
+      "epoch": 32,
+      "eval_accuracy": 0.8056,
+      "mean_reward": 0.9953
+    },
+    {
+      "epoch": 48,
+      "eval_accuracy": 1.0,
+      "mean_reward": 0.9954
+    },
+    {
+      "epoch": 64,
+      "eval_accuracy": 0.8056,
+      "mean_reward": 0.9953
+    }
+  ]
+}

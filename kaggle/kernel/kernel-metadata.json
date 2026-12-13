@@ -1,0 +1,30 @@
+{
+  "id": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+  "title": "PLE CAD GRPO Reinforcement Learning Trainer",
+  "code_file": "ple_cad_grpo_rl.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gemma-4",
+    "reinforcement-learning",
+    "grpo",
+    "cad",
+    "physical-engineering"
+  ],
+  "dataset_sources": [
+    "shreyanshsingh7777/ple-cad-rl-corpus",
+    "mohammedusama1/cadquery-training-data",
+    "aiarchitectures/house-plans-dxf-json-csv",
+    "plancaliber/us-space-planning-and-building-code-dataset-2026"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [
+    "google/gemma-4/transformers/gemma-4-e2b-it/1",
+    "qwen-lm/qwen2.5-coder/transformers/3b-instruct/1"
+  ]
+}

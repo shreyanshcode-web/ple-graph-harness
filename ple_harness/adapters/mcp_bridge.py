@@ -6,6 +6,13 @@ import json
 import sys
 from typing import Any, Callable, Dict, List, Optional
 
+from ..engineering.cad_understanding import (
+    deep_parse_dxf,
+    deep_parse_ifc_step,
+    deep_parse_obj,
+    deep_parse_sculta_source,
+    encode_cad_context_for_model,
+)
 from ..engineering.physics_sim import simulate_physics_steps
 from ..engineering.sculta_engine import SCULTA_DISCIPLINE_TEMPLATES, ScultaSandboxRunner
 from ..engineering.solvers import (
@@ -37,6 +44,7 @@ class PLEMemoryMCPServer:
         sculta_runner: Optional[ScultaSandboxRunner] = None,
         cad_agent: Any = None,
         vector_store: Any = None,
+        rl_policy: Any = None,
         session_id: str = "mcp-default",
     ) -> None:
         self.graph_tools = graph_tools
@@ -45,6 +53,7 @@ class PLEMemoryMCPServer:
         self.sculta_runner = sculta_runner
         self.cad_agent = cad_agent
         self.vector_store = vector_store or getattr(graph_tools.graph, "vector_store", None)
+        self.rl_policy = rl_policy
         self.session_id = session_id
         self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "graph_ingest_episode": self._tool_ingest,
@@ -55,6 +64,8 @@ class PLEMemoryMCPServer:
             "vector_upsert": self._tool_vector_upsert,
             "vector_semantic_search": self._tool_vector_search,
             "model_memory_summary": self._tool_model_memory_summary,
+            "cad_deep_inspect": self._tool_cad_deep_inspect,
+            "rl_policy_optimize": self._tool_rl_policy_optimize,
             "clash_detect_3d": self._tool_clash_detect,
             "physics_simulate_3d": self._tool_physics_simulate,
             "sculta_eval_3d": self._tool_sculta_eval,
@@ -276,6 +287,32 @@ class PLEMemoryMCPServer:
                 "description": "Summarize per-model Graph Memory edges/nodes and Vector DB embeddings stored across every model.",
                 "inputSchema": {"type": "object", "properties": {}},
             },
+            {
+                "name": "cad_deep_inspect",
+                "description": "Parse and understand raw DXF, IFC4, STEP, OBJ, or Sculta-Pipe CAD sources into canonical BIM bounds, clash alerts, and Model Context Card.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "format": {"type": "string", "enum": ["dxf", "ifc", "step", "obj", "sculta"]},
+                        "content": {"type": "string"},
+                        "filename": {"type": "string", "default": "model"},
+                    },
+                    "required": ["format", "content"],
+                },
+            },
+            {
+                "name": "rl_policy_optimize",
+                "description": "Evaluate and rank CAD actions/fixes using the GRPO reinforcement-learned policy + verifiable 3D clash & physics rewards.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "elements": {"type": "array", "items": {"type": "object"}},
+                        "environment": {"type": "string", "default": "earth"},
+                        "instruction": {"type": "string", "default": ""},
+                    },
+                    "required": ["elements"],
+                },
+            },
         ]
 
     def handle_rpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -399,6 +436,39 @@ class PLEMemoryMCPServer:
 
     def _tool_model_memory_summary(self, _args: Dict[str, Any]) -> Dict[str, Any]:
         return self.updater.graph.model_statistics()
+
+    def _tool_cad_deep_inspect(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        fmt = str(args.get("format") or "ifc").lower().strip()
+        content = str(args.get("content") or "")
+        fname = str(args.get("filename") or f"upload.{fmt}")
+        if fmt == "dxf":
+            parsed = deep_parse_dxf(content, fname)
+        elif fmt in ("ifc", "step", "stp"):
+            parsed = deep_parse_ifc_step(content, fname)
+        elif fmt == "obj":
+            parsed = deep_parse_obj(content, fname)
+        else:
+            parsed = deep_parse_sculta_source(content, fname)
+        els = parsed.get("bim_elements") or []
+        card = encode_cad_context_for_model(
+            bim_elements=els,
+            clash_report=parsed.get("clash_report"),
+            codes_detected=parsed.get("codes_detected"),
+            units_detected=parsed.get("units_detected"),
+        )
+        return {**parsed, "model_context_card": card}
+
+    def _tool_rl_policy_optimize(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        pol = self.rl_policy
+        if pol is None and self.cad_agent is not None:
+            pol = getattr(self.cad_agent, "rl_policy", None)
+        if pol is None:
+            raise RuntimeError("CADRLPolicyEngine is not initialized")
+        return pol.recommend_action(
+            bim_elements=args.get("elements") or [],
+            instruction=str(args.get("instruction") or ""),
+            environment=str(args.get("environment") or "earth"),
+        )
 
     def _tool_insight_forge(self, args: Dict[str, Any]) -> Dict[str, Any]:
         res = self.graph_tools.insight_forge(

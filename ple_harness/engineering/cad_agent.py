@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..memory.graph_tools import GraphMemoryTools
 from ..memory.updater import GraphMemoryUpdater
@@ -14,6 +14,9 @@ from ..security.audit import TamperEvidentAuditLedger
 from .physics_sim import ENVIRONMENT_PRESETS, simulate_physics_steps
 from .sculta_engine import ScultaRunResult, ScultaSandboxRunner
 from .solvers import detect_3d_clashes
+
+if TYPE_CHECKING:
+    from ..rl.policy_engine import CADRLPolicyEngine
 
 
 def _make_box_obj(
@@ -294,12 +297,18 @@ class ScultaBuilderAgent:
         graph_tools: Optional[GraphMemoryTools] = None,
         updater: Optional[GraphMemoryUpdater] = None,
         audit: Optional[TamperEvidentAuditLedger] = None,
+        rl_policy: Optional[CADRLPolicyEngine] = None,
     ) -> None:
         self.sculta = sculta
         self.model = model
         self.graph_tools = graph_tools
         self.updater = updater
         self.audit = audit
+        if rl_policy is None:
+            from ..rl.policy_engine import CADRLPolicyEngine as _RLPolicy
+
+            rl_policy = _RLPolicy()
+        self.rl_policy = rl_policy
 
     def build_objects(
         self,
@@ -1256,6 +1265,22 @@ class ScultaBuilderAgent:
 
         added_objects = [o for o in workspace if o["id"] in added_ids]
         sculta_res = last_audit.get("sculta_result")
+        from ..rl.rewards import compute_cad_rl_reward
+
+        rl_reward = compute_cad_rl_reward(
+            candidate_objects=workspace,
+            sculta_code=last_audit["sculta_code"],
+            environment=active_env,
+            solver_profile=solver_profile,
+            prompt=prompt,
+        )
+        rl_rec = self.rl_policy.recommend_action(
+            bim_elements=workspace,
+            clash_report=last_audit["clash_report"],
+            instruction=prompt,
+            environment=active_env,
+            top_n=3,
+        )
         urls = (
             {k: f"/api/sculta/artifact/{sculta_res.run_id}/{fname}" for k, fname in sculta_res.artifacts.items()}
             if sculta_res is not None
@@ -1302,6 +1327,12 @@ class ScultaBuilderAgent:
             "clash_report": last_audit["clash_report"],
             "physics_report": last_audit["physics_report"],
             "overall_pass": last_audit["overall_pass"],
+            "rl_reward": rl_reward,
+            "rl_recommendation": {
+                "recommended_action": rl_rec.get("recommended_action"),
+                "candidates": rl_rec.get("candidates"),
+                "policy_info": rl_rec.get("policy_info"),
+            },
             "trace": trace,
             "usage": usage_totals,
         }

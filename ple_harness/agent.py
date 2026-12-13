@@ -19,6 +19,7 @@ from .cache.sqlite_l2 import SQLiteL2Store
 from .memory.vector_store import EncryptedVectorStore
 from .config import HarnessConfig
 from .engineering.cad_agent import ScultaBuilderAgent
+from .engineering.cad_understanding import encode_cad_context_for_model
 from .engineering.parsers import parse_engineering_file
 from .engineering.physics_sim import simulate_physics_steps
 from .engineering.sculta_engine import ScultaSandboxRunner
@@ -32,6 +33,7 @@ from .engineering.verifier import EngineeringVerifier
 from .memory.graph_engine import LocalTemporalGraph
 from .memory.graph_tools import GraphMemoryTools
 from .memory.updater import GraphMemoryUpdater
+from .rl import CADRLPolicyEngine, compute_cad_rl_reward
 from .models.base import ModelProvider
 from .models.registry import resolve_model_provider
 from .security.audit import TamperEvidentAuditLedger
@@ -159,6 +161,7 @@ class PLEHarnessRuntime:
         self.cache = HybridEncryptedCache(self.l1, self.l2, default_ttl_sec=self.config.cache_ttl_sec)
         self.api_cache = RedisAPICacheMiddleware(self.cache, audit=self.audit)
         self.vector_store = EncryptedVectorStore(self.cache)
+        self.rl_policy = CADRLPolicyEngine()
         self.sculta = ScultaSandboxRunner(
             sandbox_root=self.config.state_dir / "sculta_sandbox",
             cache=self.cache,
@@ -183,7 +186,7 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, vector_search, vector_upsert, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
+        "graph_quick_search, vector_search, vector_upsert, cad_deep_inspect, rl_policy_optimize, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -219,6 +222,7 @@ class PLEEngineeringAgent:
             graph_tools=self.graph_tools,
             updater=self.updater,
             audit=runtime.audit,
+            rl_policy=runtime.rl_policy,
         )
         self.mcp_server = PLEMemoryMCPServer(
             graph_tools=self.graph_tools,
@@ -227,6 +231,7 @@ class PLEEngineeringAgent:
             sculta_runner=runtime.sculta,
             cad_agent=self.cad_agent,
             vector_store=runtime.vector_store,
+            rl_policy=runtime.rl_policy,
             session_id=session_id,
         )
         self._mcp_sessions: Dict[str, Dict[str, Any]] = {}
@@ -450,16 +455,23 @@ class PLEEngineeringAgent:
         listing = (res.get("output") or "").strip()
         lines = [ln.strip() for ln in listing.splitlines() if ln.strip()][:40]
 
-        # Read up to 8 lightweight text/spec/json/ifc/dxf files immediately into Graph Memory
+        # Read up to 16 CAD/BIM/spec/table files immediately into Graph Memory & Vector DB
+        supported_exts = (
+            ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".pdf",
+            ".ifc", ".step", ".stp", ".dxf", ".stl", ".obj", ".glb", ".sculta",
+        )
         ingested_preview: List[str] = []
+        file_kinds: List[str] = []
+        codes_all: set[str] = set()
+        units_all: set[str] = set()
+        revs_all: set[str] = set()
+        file_summaries: List[str] = []
+
         for candidate in lines:
             clean_name = candidate.lstrip("./")
-            if not any(
-                clean_name.lower().endswith(ext)
-                for ext in (".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".ifc", ".dxf")
-            ):
+            if not any(clean_name.lower().endswith(ext) for ext in supported_exts):
                 continue
-            if len(ingested_preview) >= 8:
+            if len(ingested_preview) >= 16:
                 break
             rf = await bridge.read_file(clean_name)
             if not rf.get("ok"):
@@ -470,8 +482,13 @@ class PLEEngineeringAgent:
             try:
                 tmp_path = Path(self.runtime.config.state_dir) / "recon_tmp" / Path(clean_name).name
                 tmp_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path.write_bytes(raw_bytes[:200_000])
+                tmp_path.write_bytes(raw_bytes[:500_000])
                 parsed = parse_engineering_file(tmp_path)
+                file_kinds.append(parsed.kind)
+                if isinstance(parsed.structured, dict):
+                    codes_all.update(str(c) for c in (parsed.structured.get("codes_detected") or []))
+                    units_all.update(str(u) for u in (parsed.structured.get("units_detected") or []))
+                    revs_all.update(str(r) for r in (parsed.structured.get("revision_tags") or []))
                 self.updater.record_observation(
                     action_type="INGEST_FILE",
                     source_ref=clean_name,
@@ -479,11 +496,42 @@ class PLEEngineeringAgent:
                 )
                 if parsed.bim_elements:
                     bim_elements.extend(parsed.bim_elements)
-                ingested_preview.append(f"- {clean_name} ({parsed.kind}, {len(raw_bytes)}B)")
+                entry_line = f"{clean_name} ({parsed.kind}, {len(raw_bytes)}B, elements={len(parsed.bim_elements)})"
+                ingested_preview.append(f"- {entry_line}")
+                file_summaries.append(entry_line)
             except Exception:
                 continue
 
-        return listing + ("\n\nIngested into Graph Memory:\n" + "\n".join(ingested_preview) if ingested_preview else "")
+        cad_context = encode_cad_context_for_model(
+            bim_elements=bim_elements,
+            codes_detected=sorted(codes_all),
+            units_detected=sorted(units_all),
+            revision_tags=sorted(revs_all),
+            file_summaries=file_summaries,
+        )
+        rl_guide = ""
+        if bim_elements:
+            rl_rec = self.runtime.rl_policy.recommend_action(
+                bim_elements=bim_elements,
+                file_kinds=file_kinds,
+                units_detected=sorted(units_all),
+                codes_detected=sorted(codes_all),
+                revision_tags=sorted(revs_all),
+                top_n=3,
+            )
+            rl_guide = (
+                f"\nRL POLICY GUIDE ({rl_rec['policy_info']['kaggle_base_model']}, "
+                f"acc={rl_rec['policy_info']['post_accuracy']}): "
+                f"recommended={rl_rec['recommended_action']}, "
+                f"top_candidates={rl_rec['candidates'][:3]}"
+            )
+
+        out_parts = [listing]
+        if ingested_preview:
+            out_parts.append("Ingested into Graph & Vector Memory:\n" + "\n".join(ingested_preview))
+        if bim_elements or codes_all or units_all:
+            out_parts.append(cad_context + rl_guide)
+        return "\n\n".join(out_parts)
 
     async def _await_with_cancel(
         self,
@@ -739,6 +787,35 @@ class PLEEngineeringAgent:
                     discipline=str(args.get("discipline") or "general_engineering"),
                     source_ref=str(args.get("source_ref") or f"agent_{self.session_id}"),
                 )
+            if action == "cad_deep_inspect":
+                target_path = str(args.get("path") or "")
+                rf = await bridge.read_file(target_path)
+                if not rf.get("ok"):
+                    return rf
+                tmp_path = Path(self.runtime.config.state_dir) / "recon_tmp" / Path(target_path).name
+                tmp_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_bytes((rf.get("bytes") or b"")[:2_000_000])
+                parsed = parse_engineering_file(tmp_path)
+                if parsed.bim_elements:
+                    bim_elements.extend(parsed.bim_elements)
+                card = encode_cad_context_for_model(bim_elements=parsed.bim_elements or bim_elements)
+                return {
+                    "ok": True,
+                    "kind": parsed.kind,
+                    "structured": parsed.structured,
+                    "elements_added": len(parsed.bim_elements),
+                    "model_context_card": card,
+                }
+            if action == "rl_policy_optimize":
+                els = args.get("elements") or bim_elements
+                rec = self.runtime.rl_policy.recommend_action(
+                    bim_elements=els,
+                    instruction=str(args.get("instruction") or ""),
+                    environment=str(args.get("environment") or "earth"),
+                )
+                if args.get("apply") and isinstance(rec.get("optimized_objects"), list):
+                    bim_elements[:] = rec["optimized_objects"]
+                return rec
             if action == "clash_detect_3d":
                 els = args.get("elements") or bim_elements
                 if els:

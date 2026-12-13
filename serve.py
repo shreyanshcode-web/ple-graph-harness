@@ -277,6 +277,7 @@ async def serve_forever() -> None:
             vector_store=runtime.vector_store,
             api_cache=runtime.api_cache,
             graph=dummy_agent.graph,
+            rl_policy=runtime.rl_policy,
             auth_token=cfg.telemetry_token,
         )
 
