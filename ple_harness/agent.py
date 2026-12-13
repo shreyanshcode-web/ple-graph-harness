@@ -11,11 +11,12 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .adapters.agent_driver import resolve_external_driver
-from .adapters.mcp_bridge import PLEMemoryMCPServer
+from .adapters import PLEMemoryMCPServer, resolve_external_driver
+from .cache.api_middleware import RedisAPICacheMiddleware
 from .cache.hybrid_cache import HybridEncryptedCache
 from .cache.redis_l1 import RedisL1Cache
 from .cache.sqlite_l2 import SQLiteL2Store
+from .memory.vector_store import EncryptedVectorStore
 from .config import HarnessConfig
 from .engineering.cad_agent import ScultaBuilderAgent
 from .engineering.parsers import parse_engineering_file
@@ -156,6 +157,8 @@ class PLEHarnessRuntime:
         )
         self.l2 = SQLiteL2Store(self.config.sqlite_path, self.crypto)
         self.cache = HybridEncryptedCache(self.l1, self.l2, default_ttl_sec=self.config.cache_ttl_sec)
+        self.api_cache = RedisAPICacheMiddleware(self.cache, audit=self.audit)
+        self.vector_store = EncryptedVectorStore(self.cache)
         self.sculta = ScultaSandboxRunner(
             sandbox_root=self.config.state_dir / "sculta_sandbox",
             cache=self.cache,
@@ -180,7 +183,7 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
+        "graph_quick_search, vector_search, vector_upsert, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -197,13 +200,18 @@ class PLEEngineeringAgent:
             f"ple_{session_id}",
             runtime.cache,
             name=f"PLE Session {session_id}",
+            vector_store=runtime.vector_store,
         )
         self.model = model_override or resolve_model_provider(
             runtime.config.model_api,
             cache=runtime.cache,
         )
         self.graph_tools = GraphMemoryTools(self.graph, model=self.model)
-        self.updater = GraphMemoryUpdater(self.graph, batch_size=4)
+        self.updater = GraphMemoryUpdater(
+            self.graph,
+            batch_size=4,
+            default_model_api=self.model.model_id,
+        )
         self.verifier = EngineeringVerifier(self.graph_tools)
         self.cad_agent = ScultaBuilderAgent(
             sculta=runtime.sculta,
@@ -218,6 +226,7 @@ class PLEEngineeringAgent:
             audit=runtime.audit,
             sculta_runner=runtime.sculta,
             cad_agent=self.cad_agent,
+            vector_store=runtime.vector_store,
             session_id=session_id,
         )
         self._mcp_sessions: Dict[str, Dict[str, Any]] = {}
@@ -710,7 +719,26 @@ class PLEEngineeringAgent:
             if action == "graph_panorama_search":
                 return self.graph_tools.panorama_search(str(args.get("query") or "")).to_dict()
             if action == "graph_quick_search":
-                return self.graph_tools.quick_search(str(args.get("query") or "")).to_dict()
+                return self.graph_tools.quick_search(
+                    str(args.get("query") or ""),
+                    model_api=args.get("model_api"),
+                ).to_dict()
+            if action == "vector_search":
+                return self.runtime.vector_store.search(
+                    str(args.get("query") or ""),
+                    model_api=args.get("model_api"),
+                    namespace=args.get("namespace"),
+                    discipline=args.get("discipline"),
+                    top_k=int(args.get("top_k") or 6),
+                )
+            if action == "vector_upsert":
+                return self.runtime.vector_store.upsert(
+                    str(args.get("text") or ""),
+                    model_api=str(args.get("model_api") or self.model.model_id),
+                    namespace=str(args.get("namespace") or "notes"),
+                    discipline=str(args.get("discipline") or "general_engineering"),
+                    source_ref=str(args.get("source_ref") or f"agent_{self.session_id}"),
+                )
             if action == "clash_detect_3d":
                 els = args.get("elements") or bim_elements
                 if els:
@@ -827,6 +855,8 @@ class PLEEngineeringAgent:
             graph_snapshot=graph_snap,
             audit_status=audit_snap,
             cache_stats=self.runtime.cache.telemetry_snapshot(),
+            api_cache_stats=self.runtime.api_cache.stats_snapshot(),
+            model_memory=self.graph.model_statistics(),
             usage=self.model.usage.to_dict(),
             bim_scene=scene,
         )

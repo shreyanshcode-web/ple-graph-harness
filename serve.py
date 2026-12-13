@@ -274,6 +274,9 @@ async def serve_forever() -> None:
             mcp_server=dummy_agent.mcp_server,
             sculta_runner=runtime.sculta,
             cad_agent=dummy_agent.cad_agent,
+            vector_store=runtime.vector_store,
+            api_cache=runtime.api_cache,
+            graph=dummy_agent.graph,
             auth_token=cfg.telemetry_token,
         )
 

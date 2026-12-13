@@ -86,6 +86,22 @@ class SQLiteL2Store:
                         encrypted_body TEXT NOT NULL,
                         PRIMARY KEY (graph_id, episode_id)
                     );
+
+                    CREATE TABLE IF NOT EXISTS vector_entries (
+                        vector_id TEXT PRIMARY KEY,
+                        model_api TEXT NOT NULL,
+                        namespace TEXT NOT NULL,
+                        discipline TEXT NOT NULL,
+                        source_ref TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector_blob BLOB NOT NULL,
+                        created_at TEXT NOT NULL,
+                        encrypted_payload TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_vec_model_ns ON vector_entries(model_api, namespace);
+                    CREATE INDEX IF NOT EXISTS idx_vec_disc ON vector_entries(discipline);
+                    CREATE INDEX IF NOT EXISTS idx_vec_hash ON vector_entries(model_api, namespace, content_hash);
                     """
                 )
 
@@ -283,3 +299,127 @@ class SQLiteL2Store:
                     (graph_id, content_hash),
                 ).fetchone()
         return row is not None
+
+    # --- AEAD Encrypted Persistent Vector Database Storage ---
+
+    def vector_upsert(
+        self,
+        *,
+        vector_id: str,
+        model_api: str,
+        namespace: str,
+        discipline: str,
+        source_ref: str,
+        content_hash: str,
+        dim: int,
+        vector_bytes: bytes,
+        created_at: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        enc = self.crypto.encrypt_json(payload, purpose="vector", context=f"{model_api}:{namespace}")
+        with self._lock:
+            with closing(self._connect()) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT INTO vector_entries (
+                        vector_id, model_api, namespace, discipline, source_ref,
+                        content_hash, dim, vector_blob, created_at, encrypted_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(vector_id) DO UPDATE SET
+                        model_api = excluded.model_api,
+                        namespace = excluded.namespace,
+                        discipline = excluded.discipline,
+                        source_ref = excluded.source_ref,
+                        content_hash = excluded.content_hash,
+                        dim = excluded.dim,
+                        vector_blob = excluded.vector_blob,
+                        encrypted_payload = excluded.encrypted_payload
+                    """,
+                    (
+                        vector_id,
+                        model_api,
+                        namespace,
+                        discipline,
+                        source_ref,
+                        content_hash,
+                        dim,
+                        vector_bytes,
+                        created_at,
+                        enc,
+                    ),
+                )
+
+    def vector_find_by_hash(self, model_api: str, namespace: str, content_hash: str) -> Optional[str]:
+        with self._lock:
+            with closing(self._connect()) as conn, conn:
+                row = conn.execute(
+                    "SELECT vector_id FROM vector_entries WHERE model_api = ? AND namespace = ? AND content_hash = ? LIMIT 1",
+                    (model_api, namespace, content_hash),
+                ).fetchone()
+        return str(row[0]) if row else None
+
+    def vector_fetch_candidates(
+        self,
+        *,
+        model_api: Optional[str] = None,
+        namespace: Optional[str] = None,
+        discipline: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if model_api:
+            clauses.append("model_api = ?")
+            params.append(model_api)
+        if namespace:
+            clauses.append("namespace = ?")
+            params.append(namespace)
+        if discipline:
+            clauses.append("discipline = ?")
+            params.append(discipline)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT vector_id, model_api, namespace, discipline, source_ref, dim, vector_blob, created_at, encrypted_payload "
+            f"FROM vector_entries {where}"
+        )
+        with self._lock:
+            with closing(self._connect()) as conn, conn:
+                rows = conn.execute(sql, params).fetchall()
+        out: List[Dict[str, Any]] = []
+        for vid, m_api, ns, disc, src, dim, blob, ts, enc in rows:
+            try:
+                dec = self.crypto.decrypt_json(enc, expected_purpose="vector", expected_context=f"{m_api}:{ns}")
+            except Exception:
+                continue
+            out.append(
+                {
+                    "vector_id": vid,
+                    "model_api": m_api,
+                    "namespace": ns,
+                    "discipline": disc,
+                    "source_ref": src,
+                    "dim": int(dim),
+                    "vector_blob": blob,
+                    "created_at": ts,
+                    "payload": dec,
+                }
+            )
+        return out
+
+    def vector_stats_by_model(self) -> Dict[str, Any]:
+        with self._lock:
+            with closing(self._connect()) as conn, conn:
+                rows = conn.execute(
+                    "SELECT model_api, namespace, discipline, COUNT(*) FROM vector_entries GROUP BY model_api, namespace, discipline"
+                ).fetchall()
+        per_model: Dict[str, Dict[str, Any]] = {}
+        total = 0
+        for m_api, ns, disc, cnt in rows:
+            total += int(cnt)
+            entry = per_model.setdefault(
+                str(m_api),
+                {"total_vectors": 0, "namespaces": {}, "disciplines": {}},
+            )
+            entry["total_vectors"] += int(cnt)
+            entry["namespaces"][str(ns)] = entry["namespaces"].get(str(ns), 0) + int(cnt)
+            entry["disciplines"][str(disc)] = entry["disciplines"].get(str(disc), 0) + int(cnt)
+        return {"total_vectors": total, "models": per_model}

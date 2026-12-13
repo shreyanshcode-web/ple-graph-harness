@@ -34,10 +34,12 @@ class GraphMemoryUpdater:
         *,
         batch_size: int = 5,
         flush_interval_sec: float = 0.25,
+        default_model_api: str = "global",
     ) -> None:
         self.graph = graph
         self.batch_size = max(1, batch_size)
         self.flush_interval_sec = flush_interval_sec
+        self.default_model_api = default_model_api
         self._queue: Queue[EngineeringEpisode] = Queue()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -58,9 +60,10 @@ class GraphMemoryUpdater:
         source_ref: str,
         content: str,
         discipline: Optional[str] = None,
+        model_api: Optional[str] = None,
         metadata: Optional[Dict[str, str]] = None,
     ) -> str:
-        """Enqueue a structured engineering observation for background graph indexing."""
+        """Enqueue a structured engineering observation for background graph & vector DB indexing."""
         ep_id = str(uuid.uuid4())
         inferred_disc = discipline or EngineeringFactExtractor.infer_discipline(source_ref, content)
         episode = EngineeringEpisode(
@@ -69,6 +72,7 @@ class GraphMemoryUpdater:
             action_type=action_type,
             source_ref=source_ref,
             content=content,
+            model_api=(model_api or self.default_model_api or "global"),
             timestamp=utc_now_iso(),
             metadata=dict(metadata or {}),
         )

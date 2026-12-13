@@ -59,6 +59,8 @@ class TelemetryStateStore:
         self.bim_scene: Dict[str, Any] = dict(DEFAULT_SAMPLE_BIM_SCENE)
         self.clash_report: Dict[str, Any] = detect_3d_clashes(self.bim_scene["elements"])
         self.cache_stats: Dict[str, Any] = {}
+        self.api_cache_stats: Dict[str, Any] = {}
+        self.model_memory: Dict[str, Any] = {}
         self.usage: Dict[str, Any] = {}
         self.graph_snapshot: Dict[str, Any] = {"nodes": [], "edges": [], "stats": {}}
         self.audit_status: Dict[str, Any] = {"valid": True, "verified_count": 0}
@@ -86,6 +88,8 @@ class TelemetryStateStore:
                 "driver": self.driver,
                 "status": self.status,
                 "cache_stats": self.cache_stats,
+                "api_cache_stats": self.api_cache_stats,
+                "model_memory": self.model_memory,
                 "usage": self.usage,
                 "audit_status": self.audit_status,
                 "clash_summary": {
@@ -105,6 +109,9 @@ def start_telemetry_server(
     mcp_server: Any = None,
     sculta_runner: Any = None,
     cad_agent: Any = None,
+    vector_store: Any = None,
+    api_cache: Any = None,
+    graph: Any = None,
     auth_token: Optional[str] = None,
 ) -> ThreadingHTTPServer:
     """Start non-blocking HTTP telemetry & MCP API server in a daemon thread."""
@@ -121,19 +128,72 @@ def start_telemetry_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            data: bytes,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-PLE-Token, X-Gemini-Api-Key")
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "X-PLE-Cache, X-PLE-Cache-Layer, X-PLE-Cache-Backend, X-PLE-Model",
+            )
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_json(self, status: int, body: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: Any,
+            *,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
             raw = json.dumps(body, default=str).encode("utf-8")
-            self._send_bytes(status, "application/json; charset=utf-8", raw)
+            self._send_bytes(status, "application/json; charset=utf-8", raw, extra_headers=extra_headers)
+
+        def _cached_post(
+            self,
+            route: str,
+            payload: Dict[str, Any],
+            compute_fn: Any,
+            *,
+            model_api: str = "global",
+            bypass_cache: bool = False,
+        ) -> tuple[Dict[str, Any], Dict[str, str]]:
+            if api_cache is None:
+                return compute_fn(), {"X-PLE-Cache": "BYPASS", "X-PLE-Model": model_api}
+            out, meta = api_cache.execute_cached(
+                route=route,
+                payload=payload,
+                compute_fn=compute_fn,
+                model_api=model_api,
+                bypass_cache=bypass_cache,
+            )
+            self._sync_telemetry_counters()
+            hdrs = {
+                "X-PLE-Cache": "HIT" if meta.get("hit") else "MISS",
+                "X-PLE-Cache-Layer": str(meta.get("layer") or "compute"),
+                "X-PLE-Cache-Backend": str(meta.get("backend") or "memory-lru"),
+                "X-PLE-Model": str(meta.get("model_api") or model_api),
+            }
+            return out, hdrs
+
+        def _sync_telemetry_counters(self) -> None:
+            with state_store._lock:
+                if api_cache is not None:
+                    state_store.api_cache_stats = api_cache.stats_snapshot()
+                if graph is not None:
+                    state_store.model_memory = graph.model_statistics()
 
         def _authorized(self) -> bool:
             if not auth_token:
@@ -180,6 +240,24 @@ def start_telemetry_server(
             elif self.path == "/api/audit":
                 with state_store._lock:
                     self._send_json(HTTPStatus.OK, state_store.audit_status)
+            elif self.path == "/api/vector/stats":
+                if vector_store is None:
+                    self._send_json(HTTPStatus.OK, {"total_vectors": 0, "models": {}})
+                else:
+                    self._send_json(HTTPStatus.OK, vector_store.model_statistics())
+            elif self.path == "/api/models/memory":
+                vec_stats = vector_store.model_statistics() if vector_store is not None else {"total_vectors": 0, "models": {}}
+                graph_stats = graph.model_statistics() if graph is not None else {}
+                cache_stats = api_cache.stats_snapshot() if api_cache is not None else state_store.cache_stats
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "graph": graph_stats,
+                        "vector_db": vec_stats,
+                        "redis_api_cache": cache_stats,
+                    },
+                )
             elif self.path == "/api/physics/presets":
                 self._send_json(HTTPStatus.OK, ENVIRONMENT_PRESETS)
             elif self.path == "/api/sculta/templates":
@@ -223,7 +301,12 @@ def start_telemetry_server(
             if self.path == "/api/clash-check":
                 elements = payload.get("elements") or []
                 min_clr = float(payload.get("min_clearance_m", 0.05))
-                report = detect_3d_clashes(elements, min_clearance_m=min_clr)
+                report, hdrs = self._cached_post(
+                    "clash_check",
+                    {"elements": elements, "min_clearance_m": min_clr},
+                    lambda: detect_3d_clashes(elements, min_clearance_m=min_clr),
+                    bypass_cache=bool(payload.get("bypass_cache")),
+                )
                 state_store.update(
                     bim_scene={
                         "scene_id": payload.get("scene_id", "custom-scene"),
@@ -232,7 +315,73 @@ def start_telemetry_server(
                         "elements": elements,
                     }
                 )
-                self._send_json(HTTPStatus.OK, report)
+                self._send_json(HTTPStatus.OK, report, extra_headers=hdrs)
+                return
+
+            if self.path == "/api/vector/ingest":
+                if vector_store is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Vector store unavailable"})
+                    return
+                text = str(payload.get("text") or "").strip()
+                if not text:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text is required"})
+                    return
+                model_id = str(payload.get("model_api") or state_store.model_api or "global")
+                header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
+                res = vector_store.upsert(
+                    text,
+                    model_api=model_id,
+                    namespace=str(payload.get("namespace") or "api_ingest"),
+                    discipline=str(payload.get("discipline") or "general_engineering"),
+                    source_ref=str(payload.get("source_ref") or "api"),
+                    metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None,
+                    gemini_api_key=header_key,
+                )
+                if graph is not None:
+                    from ..memory.models import EngineeringEpisode
+
+                    graph.add_episode(
+                        EngineeringEpisode(
+                            episode_id=res["vector_id"],
+                            discipline=str(payload.get("discipline") or "general_engineering"),
+                            action_type="VECTOR_INGEST",
+                            source_ref=str(payload.get("source_ref") or "api"),
+                            content=text,
+                            model_api=model_id,
+                        )
+                    )
+                self._sync_telemetry_counters()
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if self.path == "/api/vector/search":
+                if vector_store is None:
+                    self._send_json(HTTPStatus.OK, {"query": payload.get("query", ""), "results": []})
+                    return
+                query = str(payload.get("query") or "").strip()
+                model_id = payload.get("model_api")
+                header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
+                res, hdrs = self._cached_post(
+                    "vector_search",
+                    {
+                        "query": query,
+                        "model_api": model_id or "",
+                        "namespace": payload.get("namespace") or "",
+                        "discipline": payload.get("discipline") or "",
+                        "top_k": int(payload.get("top_k") or 8),
+                    },
+                    lambda: vector_store.search(
+                        query,
+                        model_api=model_id,
+                        namespace=payload.get("namespace"),
+                        discipline=payload.get("discipline"),
+                        top_k=int(payload.get("top_k") or 8),
+                        gemini_api_key=header_key,
+                    ),
+                    model_api=str(model_id or "all"),
+                    bypass_cache=bool(payload.get("bypass_cache")),
+                )
+                self._send_json(HTTPStatus.OK, res, extra_headers=hdrs)
                 return
 
             if self.path == "/api/resolve-demo-clash":
@@ -259,28 +408,49 @@ def start_telemetry_server(
                 unit = str(payload.get("unit") or "m")
                 strict = bool(payload.get("strict", True))
                 critique = bool(payload.get("critique", True))
+                model_req = str(payload.get("model_api") or state_store.model_api or "global").strip()
+                header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
                 try:
-                    res = sculta_runner.eval_script(
-                        code,
-                        session_id=str(payload.get("session_id") or "studio"),
-                        strict=strict,
-                        critique=critique,
-                        scene=True,
-                        unit=unit,
+                    def _run_sculta_eval() -> Dict[str, Any]:
+                        res = sculta_runner.eval_script(
+                            code,
+                            session_id=str(payload.get("session_id") or "studio"),
+                            strict=strict,
+                            critique=critique,
+                            scene=True,
+                            unit=unit,
+                        )
+                        out = res.to_dict()
+                        out["urls"] = {
+                            k: f"/api/sculta/artifact/{res.run_id}/{fname}"
+                            for k, fname in res.artifacts.items()
+                        }
+                        if vector_store is not None and out.get("ok"):
+                            vector_store.upsert(
+                                f"Sculta eval {res.run_id}: parts={res.diagnostics.get('part_count', 0)}, unit={unit}\n{code[:600]}",
+                                model_api=model_req,
+                                namespace="sculta_evals",
+                                discipline=str(payload.get("discipline") or "mechanical"),
+                                source_ref=f"sculta:{res.run_id}",
+                                gemini_api_key=header_key,
+                            )
+                        return out
+
+                    out, hdrs = self._cached_post(
+                        "sculta_eval",
+                        {"code": code, "unit": unit, "strict": strict, "critique": critique},
+                        _run_sculta_eval,
+                        model_api=model_req,
+                        bypass_cache=bool(payload.get("bypass_cache")),
                     )
-                    out = res.to_dict()
-                    out["urls"] = {
-                        k: f"/api/sculta/artifact/{res.run_id}/{fname}"
-                        for k, fname in res.artifacts.items()
-                    }
                     state_store.push_event(
                         "sculta_eval",
-                        f"Sculta {res.run_id}: ok={res.ok}, parts={res.diagnostics.get('part_count', 0)}",
+                        f"Sculta {out.get('run_id', '')} ({hdrs.get('X-PLE-Cache', 'MISS')}): ok={out.get('ok')}",
                     )
                     with state_store._lock:
-                        if res.clash_report:
-                            state_store.clash_report = res.clash_report
-                    self._send_json(HTTPStatus.OK, out)
+                        if out.get("clash_report"):
+                            state_store.clash_report = out["clash_report"]
+                    self._send_json(HTTPStatus.OK, out, extra_headers=hdrs)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -292,14 +462,25 @@ def start_telemetry_server(
                 solver_profile = str(payload.get("solver_profile") or "unreal_chaos")
                 overrides = payload.get("env_overrides")
                 try:
-                    sim_res = simulate_physics_steps(
-                        elements,
-                        environment=env_name,
-                        steps=steps,
-                        solver_profile=solver_profile,
-                        env_overrides=overrides,
+                    sim_res, hdrs = self._cached_post(
+                        "physics_simulate",
+                        {
+                            "elements": elements,
+                            "environment": env_name,
+                            "steps": steps,
+                            "solver_profile": solver_profile,
+                            "env_overrides": overrides,
+                        },
+                        lambda: simulate_physics_steps(
+                            elements,
+                            environment=env_name,
+                            steps=steps,
+                            solver_profile=solver_profile,
+                            env_overrides=overrides,
+                        ),
+                        bypass_cache=bool(payload.get("bypass_cache")),
                     )
-                    self._send_json(HTTPStatus.OK, sim_res)
+                    self._send_json(HTTPStatus.OK, sim_res, extra_headers=hdrs)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -313,23 +494,52 @@ def start_telemetry_server(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
                     return
                 header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
+                model_req = str(payload.get("model") or state_store.model_api or "google-cloud/gemini-4-hydrogen").strip()
                 try:
-                    res = cad_agent.build_and_simulate(
-                        prompt=prompt,
-                        discipline=str(payload.get("discipline") or "mechanical"),
-                        existing_objects=payload.get("objects") or [],
-                        mode=str(payload.get("mode") or "append"),
-                        environment=str(payload.get("environment") or "earth"),
-                        solver_profile=str(payload.get("solver_profile") or "unreal_chaos"),
-                        env_overrides=payload.get("env_overrides"),
-                        model_override=str(payload.get("model") or "").strip() or None,
-                        api_key_override=header_key,
-                        max_turns=int(payload.get("max_turns") or 7),
-                        session_id=str(payload.get("session_id") or "studio-gemini-agent"),
+                    def _run_gemini_solve() -> Dict[str, Any]:
+                        ans = cad_agent.build_and_simulate(
+                            prompt=prompt,
+                            discipline=str(payload.get("discipline") or "mechanical"),
+                            existing_objects=payload.get("objects") or [],
+                            mode=str(payload.get("mode") or "append"),
+                            environment=str(payload.get("environment") or "earth"),
+                            solver_profile=str(payload.get("solver_profile") or "unreal_chaos"),
+                            env_overrides=payload.get("env_overrides"),
+                            model_override=str(payload.get("model") or "").strip() or None,
+                            api_key_override=header_key,
+                            max_turns=int(payload.get("max_turns") or 7),
+                            session_id=str(payload.get("session_id") or "studio-gemini-agent"),
+                        )
+                        if vector_store is not None and ans.get("ok"):
+                            vector_store.upsert(
+                                f"Prompt: {prompt}\nResponse: {ans.get('agent_message', '')}\nObjects: {[o.get('name') for o in ans.get('added_objects', [])]}",
+                                model_api=str(ans.get("model") or model_req),
+                                namespace="agent_solutions",
+                                discipline=str(payload.get("discipline") or "mechanical"),
+                                source_ref="gemini-agent",
+                                metadata={"overall_pass": ans.get("overall_pass"), "env": ans.get("environment")},
+                                gemini_api_key=header_key,
+                            )
+                        return ans
+
+                    res, hdrs = self._cached_post(
+                        "gemini_agent",
+                        {
+                            "prompt": prompt,
+                            "discipline": payload.get("discipline", "mechanical"),
+                            "mode": payload.get("mode", "append"),
+                            "environment": payload.get("environment", "earth"),
+                            "solver_profile": payload.get("solver_profile", "unreal_chaos"),
+                            "objects": payload.get("objects") or [],
+                            "env_overrides": payload.get("env_overrides"),
+                        },
+                        _run_gemini_solve,
+                        model_api=model_req,
+                        bypass_cache=bool(payload.get("bypass_cache")),
                     )
                     state_store.push_event(
                         "gemini_agent_solve",
-                        f"Gemini 3D Agent: {res.get('agent_message', '')[:120]}",
+                        f"Gemini 3D Agent ({hdrs.get('X-PLE-Cache', 'MISS')}): {res.get('agent_message', '')[:120]}",
                     )
                     with state_store._lock:
                         if res.get("clash_report"):
@@ -341,7 +551,8 @@ def start_telemetry_server(
                                 "units": "meters",
                                 "elements": res["objects"],
                             }
-                    self._send_json(HTTPStatus.OK, res)
+                    self._sync_telemetry_counters()
+                    self._send_json(HTTPStatus.OK, res, extra_headers=hdrs)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": SecurityGuard.redact_secrets(str(exc))})
                 return
@@ -354,17 +565,43 @@ def start_telemetry_server(
                 if not prompt:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
                     return
+                model_req = str(payload.get("model_api") or state_store.model_api or "global").strip()
+                header_key = (self.headers.get("X-Gemini-Api-Key") or "").strip() or None
                 try:
-                    res = cad_agent.build_objects(
-                        prompt=prompt,
-                        discipline=str(payload.get("discipline") or "mechanical"),
-                        existing_objects=payload.get("objects") or [],
-                        mode=str(payload.get("mode") or "append"),
-                        session_id=str(payload.get("session_id") or "studio-agent"),
+                    def _run_sculta_agent() -> Dict[str, Any]:
+                        ans = cad_agent.build_objects(
+                            prompt=prompt,
+                            discipline=str(payload.get("discipline") or "mechanical"),
+                            existing_objects=payload.get("objects") or [],
+                            mode=str(payload.get("mode") or "append"),
+                            session_id=str(payload.get("session_id") or "studio-agent"),
+                        )
+                        if vector_store is not None and ans.get("ok"):
+                            vector_store.upsert(
+                                f"CAD Builder: {prompt}\nResponse: {ans.get('agent_message', '')}\nObjects: {[o.get('name') for o in ans.get('added_objects', [])]}",
+                                model_api=model_req,
+                                namespace="sculta_objects",
+                                discipline=str(payload.get("discipline") or "mechanical"),
+                                source_ref="sculta-agent",
+                                gemini_api_key=header_key,
+                            )
+                        return ans
+
+                    res, hdrs = self._cached_post(
+                        "sculta_agent",
+                        {
+                            "prompt": prompt,
+                            "discipline": payload.get("discipline") or "mechanical",
+                            "mode": payload.get("mode") or "append",
+                            "objects": payload.get("objects") or [],
+                        },
+                        _run_sculta_agent,
+                        model_api=model_req,
+                        bypass_cache=bool(payload.get("bypass_cache")),
                     )
                     state_store.push_event(
                         "cad_agent_create",
-                        f"AI 3D Builder: {res.get('agent_message', '')[:120]}",
+                        f"AI 3D Builder ({hdrs.get('X-PLE-Cache', 'MISS')}): {res.get('agent_message', '')[:120]}",
                     )
                     with state_store._lock:
                         if res.get("clash_report"):
@@ -376,14 +613,39 @@ def start_telemetry_server(
                                 "units": "meters",
                                 "elements": res["objects"],
                             }
-                    self._send_json(HTTPStatus.OK, res)
+                    self._sync_telemetry_counters()
+                    self._send_json(HTTPStatus.OK, res, extra_headers=hdrs)
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
             if self.path == "/api/mcp" and mcp_server is not None:
-                resp = mcp_server.handle_rpc(payload)
-                self._send_json(HTTPStatus.OK, resp or {"ok": True})
+                method = str(payload.get("method") or "")
+                params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+                tool_name = str(params.get("name") or "")
+                readonly_mcp_tools = {
+                    "graph_insight_forge",
+                    "graph_panorama_search",
+                    "graph_quick_search",
+                    "vector_semantic_search",
+                    "clash_detect_3d",
+                    "model_memory_summary",
+                }
+                if method == "tools/list" or (method == "tools/call" and tool_name in readonly_mcp_tools):
+                    args_dict = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                    model_req = str(args_dict.get("model_api") or state_store.model_api or "global")
+                    resp, hdrs = self._cached_post(
+                        "mcp_read",
+                        {"method": method, "name": tool_name, "arguments": args_dict},
+                        lambda: mcp_server.handle_rpc(payload) or {"ok": True},
+                        model_api=model_req,
+                        bypass_cache=bool(payload.get("bypass_cache")),
+                    )
+                    self._send_json(HTTPStatus.OK, resp, extra_headers=hdrs)
+                else:
+                    resp = mcp_server.handle_rpc(payload)
+                    self._sync_telemetry_counters()
+                    self._send_json(HTTPStatus.OK, resp or {"ok": True})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {self.path}"})

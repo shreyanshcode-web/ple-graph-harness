@@ -102,12 +102,13 @@ class EngineeringEpisode:
     action_type: str
     source_ref: str
     content: str
+    model_api: str = "global"
     timestamp: str = field(default_factory=utc_now_iso)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_episode_text(self) -> str:
         return (
-            f"[{self.timestamp}] [{self.discipline}] [{self.action_type}] "
+            f"[{self.timestamp}] [{self.model_api}] [{self.discipline}] [{self.action_type}] "
             f"({self.source_ref}): {self.content}"
         )
 
@@ -118,6 +119,7 @@ class EngineeringEpisode:
             "action_type": self.action_type,
             "source_ref": self.source_ref,
             "content": self.content,
+            "model_api": self.model_api,
             "timestamp": self.timestamp,
             "metadata": self.metadata,
         }

@@ -36,6 +36,7 @@ class PLEMemoryMCPServer:
         audit: TamperEvidentAuditLedger,
         sculta_runner: Optional[ScultaSandboxRunner] = None,
         cad_agent: Any = None,
+        vector_store: Any = None,
         session_id: str = "mcp-default",
     ) -> None:
         self.graph_tools = graph_tools
@@ -43,6 +44,7 @@ class PLEMemoryMCPServer:
         self.audit = audit
         self.sculta_runner = sculta_runner
         self.cad_agent = cad_agent
+        self.vector_store = vector_store or getattr(graph_tools.graph, "vector_store", None)
         self.session_id = session_id
         self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
             "graph_ingest_episode": self._tool_ingest,
@@ -50,6 +52,9 @@ class PLEMemoryMCPServer:
             "graph_panorama_search": self._tool_panorama,
             "graph_quick_search": self._tool_quick_search,
             "graph_dependency_trace": self._tool_dependency_trace,
+            "vector_upsert": self._tool_vector_upsert,
+            "vector_semantic_search": self._tool_vector_search,
+            "model_memory_summary": self._tool_model_memory_summary,
             "clash_detect_3d": self._tool_clash_detect,
             "physics_simulate_3d": self._tool_physics_simulate,
             "sculta_eval_3d": self._tool_sculta_eval,
@@ -65,7 +70,7 @@ class PLEMemoryMCPServer:
         return [
             {
                 "name": "graph_ingest_episode",
-                "description": "Ingest a drawing callout, specification excerpt, calculation, or revision into the encrypted bitemporal knowledge graph.",
+                "description": "Ingest a drawing callout, specification excerpt, calculation, or revision into the encrypted bitemporal knowledge graph and per-model Vector DB.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -73,6 +78,7 @@ class PLEMemoryMCPServer:
                         "content": {"type": "string"},
                         "action_type": {"type": "string", "default": "OBSERVATION"},
                         "discipline": {"type": "string"},
+                        "model_api": {"type": "string"},
                     },
                     "required": ["source_ref", "content"],
                 },
@@ -235,6 +241,41 @@ class PLEMemoryMCPServer:
                 "description": "Return starter Sculta-Pipe 3D CAD templates for Structural, Civil, Electrical, and Mechanical PLE disciplines.",
                 "inputSchema": {"type": "object", "properties": {}},
             },
+            {
+                "name": "vector_upsert",
+                "description": "Store dense embedding vector + AEAD-encrypted engineering text in persistent SQLite WAL Vector DB partitioned by model_api.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "model_api": {"type": "string", "default": "global"},
+                        "namespace": {"type": "string", "default": "episodes"},
+                        "discipline": {"type": "string", "default": "general_engineering"},
+                        "source_ref": {"type": "string", "default": "mcp"},
+                    },
+                    "required": ["text"],
+                },
+            },
+            {
+                "name": "vector_semantic_search",
+                "description": "Cosine k-NN semantic search across encrypted Vector DB with Redis L1 result caching, filtered by model_api or cross-model.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "model_api": {"type": "string"},
+                        "namespace": {"type": "string"},
+                        "discipline": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 6},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "model_memory_summary",
+                "description": "Summarize per-model Graph Memory edges/nodes and Vector DB embeddings stored across every model.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
         ]
 
     def handle_rpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -329,9 +370,35 @@ class PLEMemoryMCPServer:
             source_ref=args["source_ref"],
             content=args["content"],
             discipline=args.get("discipline"),
+            model_api=args.get("model_api"),
         )
         flushed = self.updater.flush_now()
         return {"episode_id": ep_id, "flushed": flushed, "stats": self.updater.graph.statistics()}
+
+    def _tool_vector_upsert(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.vector_store is None:
+            raise RuntimeError("EncryptedVectorStore is not initialized")
+        return self.vector_store.upsert(
+            str(args["text"]),
+            model_api=str(args.get("model_api") or self.updater.default_model_api or "global"),
+            namespace=str(args.get("namespace") or "episodes"),
+            discipline=str(args.get("discipline") or "general_engineering"),
+            source_ref=str(args.get("source_ref") or "mcp"),
+        )
+
+    def _tool_vector_search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.vector_store is None:
+            raise RuntimeError("EncryptedVectorStore is not initialized")
+        return self.vector_store.search(
+            str(args["query"]),
+            model_api=args.get("model_api"),
+            namespace=args.get("namespace"),
+            discipline=args.get("discipline"),
+            top_k=int(args.get("top_k") or 6),
+        )
+
+    def _tool_model_memory_summary(self, _args: Dict[str, Any]) -> Dict[str, Any]:
+        return self.updater.graph.model_statistics()
 
     def _tool_insight_forge(self, args: Dict[str, Any]) -> Dict[str, Any]:
         res = self.graph_tools.insight_forge(

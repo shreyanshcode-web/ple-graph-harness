@@ -13,10 +13,12 @@ from .models import (
 )
 from .ontology import ENGINEERING_ONTOLOGY, EngineeringFactExtractor
 from .updater import GraphMemoryUpdater
+from .vector_store import EncryptedVectorStore
 
 __all__ = [
     "ENGINEERING_ONTOLOGY",
     "EdgeInfo",
+    "EncryptedVectorStore",
     "EngineeringEpisode",
     "EngineeringFactExtractor",
     "GraphMemoryTools",

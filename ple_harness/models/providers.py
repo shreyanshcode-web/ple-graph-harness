@@ -225,10 +225,36 @@ class GeminiProvider(ModelProvider):
         previous_interaction_id: Optional[str] = None,
         max_output_tokens: Optional[int] = 4096,
         api_key_override: Optional[str] = None,
+        use_cache: bool = True,
     ) -> Any:
-        """Invoke Gemini Interactions API (`client.interactions.create`) for stateful agent loops."""
-        client = self.get_genai_client(api_key_override=api_key_override)
+        """Invoke Gemini Interactions API (`client.interactions.create`) with Redis L1 caching."""
         clean_model = (model_override or self.model_id).removeprefix("google-cloud/").removeprefix("models/")
+        cache_key = {
+            "model": clean_model,
+            "input": input_payload,
+            "system_instruction": system_instruction or "",
+            "tools": tools or [],
+            "prev": previous_interaction_id or "",
+        }
+        if use_cache and self.cache is not None and not tools and not previous_interaction_id:
+            cached = self.cache.get("gemini_interactions", cache_key)
+            if cached is not None:
+                self.usage.cache_hits += 1
+                from types import SimpleNamespace
+
+                return SimpleNamespace(
+                    id=cached.get("id", "cached-int"),
+                    output_text=cached.get("output_text", ""),
+                    steps=[],
+                    usage=SimpleNamespace(
+                        total_input_tokens=cached.get("in_tok", 0),
+                        total_output_tokens=cached.get("out_tok", 0),
+                        total_cached_tokens=cached.get("in_tok", 0),
+                    ),
+                    cached=True,
+                )
+
+        client = self.get_genai_client(api_key_override=api_key_override)
         params: Dict[str, Any] = {
             "model": clean_model,
             "input": input_payload,
@@ -244,11 +270,23 @@ class GeminiProvider(ModelProvider):
 
         interaction = client.interactions.create(**params)
         usage = getattr(interaction, "usage", None)
+        in_tok = int(getattr(usage, "total_input_tokens", None) or 0) if usage is not None else 0
+        out_tok = int(getattr(usage, "total_output_tokens", None) or 0) if usage is not None else 0
+        cached_tok = int(getattr(usage, "total_cached_tokens", None) or 0) if usage is not None else 0
         if usage is not None:
-            in_tok = int(getattr(usage, "total_input_tokens", None) or 0)
-            out_tok = int(getattr(usage, "total_output_tokens", None) or 0)
-            cached_tok = int(getattr(usage, "total_cached_tokens", None) or 0)
             self.usage.add(in_tok, out_tok, cache_read=cached_tok)
+
+        if use_cache and self.cache is not None and not tools and not previous_interaction_id:
+            self.cache.set(
+                "gemini_interactions",
+                cache_key,
+                {
+                    "id": getattr(interaction, "id", ""),
+                    "output_text": str(getattr(interaction, "output_text", "") or ""),
+                    "in_tok": in_tok,
+                    "out_tok": out_tok,
+                },
+            )
         return interaction
 
     def _send_chat(

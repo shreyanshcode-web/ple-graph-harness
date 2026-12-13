@@ -18,6 +18,7 @@ ENGINEERING_ONTOLOGY: Dict[str, Any] = {
         {"name": "Parameter", "description": "Physical parameter with numerical value and units"},
         {"name": "ClashEvent", "description": "Spatial clearance violation or cross-discipline interference"},
         {"name": "Deliverable", "description": "Target output artifact (IFC4, calculation memo, BOM, report)"},
+        {"name": "Model", "description": "AI foundation model (e.g. google-cloud/gemini-4-hydrogen, claude-opus-5-5) harnessing this data"},
         {"name": "EngineeringEntity", "description": "Fallback generic physical engineering entity"},
     ],
     "edge_types": [
@@ -31,6 +32,7 @@ ENGINEERING_ONTOLOGY: Dict[str, Any] = {
         "SPECIFIES_PARAM",
         "CONNECTS_TO",
         "OUTPUTS_TO",
+        "HARNESSED_BY_MODEL",
     ],
 }
 

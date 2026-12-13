@@ -34,9 +34,10 @@ class GraphMemoryTools:
         *,
         limit: int = 10,
         include_superseded: bool = False,
+        model_api: Optional[str] = None,
     ) -> SearchResult:
-        """Fast hybrid BM25 + TF-IDF semantic search across graph facts and nodes."""
-        cache_key = {"op": "quick", "q": query, "limit": limit, "sup": include_superseded}
+        """Fast hybrid BM25 + TF-IDF + Encrypted Vector DB cosine search across graph facts."""
+        cache_key = {"op": "quick", "q": query, "limit": limit, "sup": include_superseded, "model": model_api or ""}
         cached = self.graph.cache.get(self._cache_ns, cache_key)
         if cached is not None:
             return SearchResult(**cached)
@@ -71,6 +72,16 @@ class GraphMemoryTools:
             if node.summary and f"[{node.name}]: {node.summary}" not in seen_facts:
                 facts.append(f"[{node.name}]: {node.summary}")
                 seen_facts.add(f"[{node.name}]: {node.summary}")
+
+        # Fuse dense Vector DB cosine nearest neighbors (partitioned per model or global)
+        vec_store = getattr(self.graph, "vector_store", None)
+        if vec_store is not None:
+            vec_res = vec_store.search(query, model_api=model_api, top_k=max(3, limit // 2), min_score=0.14)
+            for hit in vec_res.get("results", []):
+                tag = f"[VectorDB:{hit['model_api']}|{hit['source_ref']} (cos={hit['score']})]: {hit['text'][:240]}"
+                if tag not in seen_facts:
+                    facts.append(tag)
+                    seen_facts.add(tag)
 
         res = SearchResult(
             facts=facts,
@@ -149,9 +160,10 @@ class GraphMemoryTools:
         task_requirement: str = "",
         *,
         max_sub_queries: int = 5,
+        model_api: Optional[str] = None,
     ) -> InsightForgeResult:
-        """Deep multi-dimensional graph retrieval with sub-query decomposition & chain tracing."""
-        cache_key = {"op": "insight", "q": query, "req": task_requirement[:200], "n": max_sub_queries}
+        """Deep multi-dimensional Graph + Vector DB retrieval with sub-query decomposition."""
+        cache_key = {"op": "insight", "q": query, "req": task_requirement[:200], "n": max_sub_queries, "m": model_api or ""}
         cached = self.graph.cache.get(self._cache_ns, cache_key)
         if cached is not None:
             return InsightForgeResult(**cached)
@@ -164,7 +176,7 @@ class GraphMemoryTools:
         entity_uuids = set()
 
         for sq in [*sub_queries, query]:
-            sr = self.quick_search(sq, limit=12, include_superseded=False)
+            sr = self.quick_search(sq, limit=12, include_superseded=False, model_api=model_api)
             for fact in sr.facts:
                 if fact not in seen_facts:
                     all_facts.append(fact)

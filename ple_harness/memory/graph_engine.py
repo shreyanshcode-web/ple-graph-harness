@@ -23,11 +23,13 @@ class LocalTemporalGraph:
         cache: HybridEncryptedCache,
         *,
         name: str = "PLE Engineering Graph",
+        vector_store: Optional[Any] = None,
     ) -> None:
         self.graph_id = graph_id
         self.name = name
         self.cache = cache
         self.l2 = cache.l2
+        self.vector_store = vector_store
         self._lock = threading.RLock()
         self._nx = nx.MultiDiGraph()
         self._nodes: Dict[str, NodeInfo] = {}
@@ -219,13 +221,35 @@ class LocalTemporalGraph:
             episode.to_dict(),
         )
 
-        # Ensure a node exists for the source reference itself
+        # Ensure a node exists for the source reference itself AND link the harnessing model
+        model_id = str(getattr(episode, "model_api", "global") or "global")
         self.upsert_node(
             episode.source_ref,
             "Deliverable",
             summary=episode.content[:400],
-            attributes={"discipline": episode.discipline, "action_type": episode.action_type},
+            attributes={"discipline": episode.discipline, "action_type": episode.action_type, "model_api": model_id},
         )
+        self.add_edge(
+            source_name=episode.source_ref,
+            target_name=f"Model:{model_id}",
+            relation="HARNESSED_BY_MODEL",
+            fact=f"{episode.source_ref} [{episode.action_type}] harnessed by {model_id}",
+            source_type="Deliverable",
+            target_type="Model",
+            evidence=episode.source_ref,
+        )
+
+        # Dual-index every graph episode into persistent AEAD-encrypted Vector DB partitioned per model
+        vec_res = None
+        if self.vector_store is not None and episode.content.strip():
+            vec_res = self.vector_store.upsert(
+                episode.content,
+                model_api=model_id,
+                namespace=episode.action_type.lower(),
+                discipline=episode.discipline,
+                source_ref=episode.source_ref,
+                metadata={"graph_id": self.graph_id, "episode_id": episode.episode_id, **episode.metadata},
+            )
 
         extracted = self._extractor.extract(episode.source_ref, episode.content)
         added_edges = 0
@@ -260,7 +284,9 @@ class LocalTemporalGraph:
         return {
             "status": "ingested",
             "episode_id": episode.episode_id,
+            "model_api": model_id,
             "edges_added": added_edges,
+            "vector_status": vec_res["status"] if vec_res else None,
         }
 
     def get_all_nodes(self) -> List[NodeInfo]:
@@ -351,6 +377,24 @@ class LocalTemporalGraph:
                 "nodes": nodes_out,
                 "edges": edges_out,
             }
+
+    def model_statistics(self) -> Dict[str, Any]:
+        """Summarize Graph nodes/edges and paired Vector DB counts partitioned per model."""
+        with self._lock:
+            per_model: Dict[str, Dict[str, Any]] = {}
+            for edge in self._edges.values():
+                if edge.name == "HARNESSED_BY_MODEL" and edge.target_node_name.startswith("Model:"):
+                    m_name = edge.target_node_name.removeprefix("Model:")
+                    bucket = per_model.setdefault(m_name, {"graph_links": 0, "sources": []})
+                    bucket["graph_links"] += 1
+                    if edge.source_node_name not in bucket["sources"] and len(bucket["sources"]) < 15:
+                        bucket["sources"].append(edge.source_node_name)
+        vec_stats = self.vector_store.model_statistics() if self.vector_store is not None else {"total_vectors": 0, "models": {}}
+        return {
+            "graph_id": self.graph_id,
+            "graph_models": per_model,
+            "vector_db": vec_stats,
+        }
 
     def _invalidate_query_cache(self) -> None:
         self.cache.invalidate_namespace(f"graph_query:{self.graph_id}")
