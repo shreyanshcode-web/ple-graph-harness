@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -179,7 +180,7 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_http, finish.\n"
+        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -229,8 +230,11 @@ class PLEEngineeringAgent:
         bridge: TaskBridge,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
         cancel_event: Optional[asyncio.Event] = None,
+        agent_timeout_sec: float = 21600.0,
     ) -> Dict[str, Any]:
         """Run end-to-end engineering task and return final message, usage, and verification."""
+        deadline_mono = time.monotonic() + max(15.0, float(agent_timeout_sec or 21600.0))
+        reserve_sec = min(120.0, max(5.0, float(agent_timeout_sec or 21600.0) * 0.08))
         self.updater.start()
         self.runtime.telemetry.update(
             session_id=self.session_id,
@@ -309,6 +313,12 @@ class PLEEngineeringAgent:
             if cancel_event is not None and cancel_event.is_set():
                 final_summary = final_summary or (
                     "Task cancelled near timeout; returning best verified engineering findings.\n"
+                    + insight.to_text()[:1500]
+                )
+                break
+            if time.monotonic() >= deadline_mono - reserve_sec and step > 1:
+                final_summary = final_summary or (
+                    "Approaching container deadline reserve; finalizing verified deliverables and findings.\n"
                     + insight.to_text()[:1500]
                 )
                 break
@@ -647,14 +657,19 @@ class PLEEngineeringAgent:
                 payload = self._parse_mcp_payload(str(res.get("body") or ""))
                 tools = ((payload.get("result") or {}).get("tools") or []) if isinstance(payload, dict) else []
                 session_info["tools"] = tools
-                tool_names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
+                tool_summaries = []
+                for t in tools[:25]:
+                    if isinstance(t, dict) and t.get("name"):
+                        props = list(((t.get("inputSchema") or {}).get("properties") or {}).keys())[:6]
+                        tool_summaries.append(f"{t['name']}({', '.join(props)})")
                 notes.append(
-                    f"MCP Server {srv.get('name', url)} (url={url}, protocol={session_info['protocol_version']}): "
-                    f"tools={tool_names} status={res.get('status')} raw={str(res.get('body', ''))[:300]}"
+                    f"MCP Server {srv.get('name', url)} (url={url}, total_tools={len(tools)}): "
+                    f"sample={tool_summaries} status={res.get('status')} "
+                    f"(use mcp_search_tools to inspect full parameters if needed)"
                 )
             except Exception as exc:
                 notes.append(f"MCP Server {url} probe error: {exc}")
-        return ("\nEXTERNAL MCP SERVERS (call with mcp_call_tool):\n" + "\n".join(notes)) if notes else ""
+        return ("\nEXTERNAL MCP SERVERS (call with mcp_call_tool / mcp_search_tools):\n" + "\n".join(notes)) if notes else ""
 
     async def _dispatch_tool(
         self,
@@ -742,6 +757,30 @@ class PLEEngineeringAgent:
                 return check_footing_bearing_and_settlement(**args)
             if action == "cooling_tower_npv":
                 return check_cooling_tower_npv(**args)
+            if action == "mcp_search_tools":
+                query = str(args.get("query") or "").lower().strip()
+                target_url = str(args.get("url") or "")
+                sessions = (
+                    {target_url: self._mcp_sessions[target_url]}
+                    if target_url in self._mcp_sessions
+                    else self._mcp_sessions
+                )
+                matches = []
+                for u, sess in sessions.items():
+                    for t in sess.get("tools") or []:
+                        if not isinstance(t, dict):
+                            continue
+                        hay = f"{t.get('name', '')} {t.get('description', '')}".lower()
+                        if not query or query in hay:
+                            matches.append(
+                                {
+                                    "url": u,
+                                    "name": t.get("name"),
+                                    "description": str(t.get("description") or "")[:200],
+                                    "inputSchema": t.get("inputSchema"),
+                                }
+                            )
+                return {"ok": True, "count": len(matches), "tools": matches[:10]}
             if action == "mcp_call_tool":
                 return await self._mcp_call_tool(
                     str(args.get("url") or ""),

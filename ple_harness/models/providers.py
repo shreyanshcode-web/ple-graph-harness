@@ -108,13 +108,15 @@ class OpenAICompatibleProvider(ModelProvider):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        is_gpt5_or_o = self.model_id.lower().startswith(("gpt-5", "o1", "o3", "o4"))
+        model_l = self.model_id.lower()
+        is_gpt5_or_o = model_l.startswith(("gpt-5", "o1", "o3", "o4"))
+        restricts_sampling = is_gpt5_or_o or ("opus-5" in model_l) or ("gemini-4" in model_l)
 
         payload: Dict[str, Any] = {
             "model": self.model_id,
             "messages": messages,
         }
-        if not is_gpt5_or_o:
+        if not restricts_sampling:
             payload["temperature"] = temperature
         if max_tokens is not None:
             key = "max_completion_tokens" if is_gpt5_or_o else "max_tokens"
@@ -125,11 +127,17 @@ class OpenAICompatibleProvider(ModelProvider):
         def _post() -> httpx.Response:
             with httpx.Client(timeout=self.timeout_sec) as client:
                 r = client.post(endpoint, headers=headers, json=payload)
-                if r.status_code in (400, 422) and json_mode and "response_format" in r.text:
-                    # Graceful capability fallback inspired by agent-users llm_client.py
+                if r.status_code in (400, 422):
                     fallback_payload = dict(payload)
-                    fallback_payload.pop("response_format", None)
-                    return client.post(endpoint, headers=headers, json=fallback_payload)
+                    changed = False
+                    if json_mode and "response_format" in r.text:
+                        fallback_payload.pop("response_format", None)
+                        changed = True
+                    if "temperature" in fallback_payload and ("temperature" in r.text.lower() or "sampling" in r.text.lower()):
+                        fallback_payload.pop("temperature", None)
+                        changed = True
+                    if changed:
+                        return client.post(endpoint, headers=headers, json=fallback_payload)
                 return r
 
         resp = _retry_http(_post)
@@ -282,7 +290,9 @@ class GeminiProvider(ModelProvider):
                 mapped_role = "model" if role == "assistant" else "user"
                 contents.append({"role": mapped_role, "parts": [{"text": text}]})
 
-        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        gen_cfg: Dict[str, Any] = {}
+        if "gemini-4" not in clean_model.lower():
+            gen_cfg["temperature"] = temperature
         if max_tokens is not None:
             gen_cfg["maxOutputTokens"] = max_tokens
         if json_mode:
@@ -380,22 +390,44 @@ class AnthropicProvider(ModelProvider):
             "Content-Type": "application/json",
         }
         sys_msgs = [m["content"] for m in messages if m.get("role") == "system"]
+        is_opus_5 = "opus-5" in self.model_id.lower()
         chat_msgs = [
-            {"role": m.get("role", "user"), "content": m.get("content", "")}
+            {
+                "role": m.get("role", "user"),
+                "content": [
+                    {
+                        "type": "text",
+                        "text": m.get("content", ""),
+                    }
+                ],
+            }
             for m in messages
             if m.get("role") != "system"
         ]
+        if not chat_msgs:
+            chat_msgs = [{"role": "user", "content": [{"type": "text", "text": "Proceed."}]}]
+        # Mark newest message block for ephemeral prompt caching (up to 4 breakpoints allowed).
+        chat_msgs[-1]["content"][0]["cache_control"] = {"type": "ephemeral"}
+
         if json_mode:
             sys_msgs.append("Respond strictly with a single valid JSON object and no markdown.")
 
         payload: Dict[str, Any] = {
             "model": self.model_id,
-            "messages": chat_msgs or [{"role": "user", "content": "Proceed."}],
-            "max_tokens": max_tokens or 4096,
-            "temperature": temperature,
+            "messages": chat_msgs,
+            "max_tokens": max_tokens or (32000 if is_opus_5 else 16384),
         }
+        # Strip temperature on Claude Opus 5.5 to avoid Stage 2 gateway HTTP 400 errors.
+        if not is_opus_5:
+            payload["temperature"] = temperature
         if sys_msgs:
-            payload["system"] = "\n\n".join(sys_msgs)
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": "\n\n".join(sys_msgs),
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
 
         def _post() -> httpx.Response:
             with httpx.Client(timeout=self.timeout_sec) as client:

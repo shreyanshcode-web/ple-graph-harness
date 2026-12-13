@@ -90,17 +90,39 @@ class WebSocketTaskBridge(TaskBridge):
         }
 
     async def write_file(self, path: str, content: str, *, append: bool = False) -> Dict[str, Any]:
-        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-        resp = await self._request(
-            "write_file",
-            {"path": path, "content_b64": b64, "append": append},
-            timeout_sec=60.0,
-        )
-        return {
-            "ok": bool(resp.get("ok", False)),
-            "size": int(resp.get("size", len(content.encode("utf-8")))),
-            "error": resp.get("error"),
-        }
+        raw = content.encode("utf-8")
+        # Stay well below 10 MB write_file and 16 MiB WebSocket frame caps via chunked appends.
+        chunk_bytes = 6_000_000
+        if len(raw) <= chunk_bytes:
+            b64 = base64.b64encode(raw).decode("ascii")
+            resp = await self._request(
+                "write_file",
+                {"path": path, "content_b64": b64, "append": append},
+                timeout_sec=60.0,
+            )
+            return {
+                "ok": bool(resp.get("ok", False)),
+                "size": int(resp.get("size", len(raw))),
+                "error": resp.get("error"),
+            }
+
+        total_written = 0
+        for idx, offset in enumerate(range(0, len(raw), chunk_bytes)):
+            part = raw[offset : offset + chunk_bytes]
+            b64 = base64.b64encode(part).decode("ascii")
+            resp = await self._request(
+                "write_file",
+                {"path": path, "content_b64": b64, "append": append or (idx > 0)},
+                timeout_sec=60.0,
+            )
+            if not resp.get("ok"):
+                return {
+                    "ok": False,
+                    "size": total_written,
+                    "error": resp.get("error", f"chunk {idx} write failed"),
+                }
+            total_written += len(part)
+        return {"ok": True, "size": total_written, "error": None}
 
     async def http_call(
         self,
@@ -154,6 +176,8 @@ async def handle_ws_connection(ws: ServerConnection, runtime: PLEHarnessRuntime)
     instruction = str(init_msg.get("instruction") or "")
     workdir = str(init_msg.get("workdir") or "/app")
     mcp_servers = init_msg.get("mcp_servers") or []
+    limits = init_msg.get("limits") or {}
+    agent_timeout_sec = float(limits.get("agent_timeout_sec") or 21600.0)
 
     agent = PLEEngineeringAgent(runtime, session_id=session_id)
 
@@ -179,6 +203,7 @@ async def handle_ws_connection(ws: ServerConnection, runtime: PLEHarnessRuntime)
             bridge=bridge,
             mcp_servers=mcp_servers,
             cancel_event=cancel_event,
+            agent_timeout_sec=agent_timeout_sec,
         )
         usage_raw = result.get("usage") or {}
         await bridge.send_frame(

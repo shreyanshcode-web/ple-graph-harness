@@ -249,3 +249,36 @@ async def test_streamable_http_mcp_sse_and_fast_cancel(
     elapsed = time.monotonic() - t0
     assert elapsed < 2.0, f"Cancel took too long: {elapsed:.2f}s"
     assert "cancelled" in cancel_res["final_message"].lower()
+
+    # Verify chunked large write_file (> 6MB) and mcp_search_tools catalog lookup
+    search_obs = await agent._dispatch_tool(
+        "mcp_search_tools",
+        {"url": "http://127.0.0.1:8000/mcp/", "query": "secret"},
+        workdir=str(workdir),
+        bridge=bridge,
+        deliverable_texts={},
+        bim_elements=[],
+    )
+    assert search_obs["ok"] is True and search_obs["count"] == 1
+    assert search_obs["tools"][0]["name"] == "secret_word"
+
+    from serve import WebSocketTaskBridge
+
+    sent_frames = []
+
+    class FakeBridge(WebSocketTaskBridge):
+        def __init__(self) -> None:
+            self._pending = {}
+            self._lock = asyncio.Lock()
+
+        async def _request(self, frame_type: str, payload: dict, timeout_sec: float = 60.0) -> dict:
+            sent_frames.append({"type": frame_type, **payload})
+            return {"ok": True, "size": len(payload.get("content_b64", ""))}
+
+    fb = FakeBridge()
+    big_text = "A" * 7_500_000
+    w_res = await fb.write_file("big_report.txt", big_text)
+    assert w_res["ok"] is True
+    assert len(sent_frames) == 2
+    assert sent_frames[0]["append"] is False
+    assert sent_frames[1]["append"] is True

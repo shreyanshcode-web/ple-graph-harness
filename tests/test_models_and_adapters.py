@@ -79,3 +79,52 @@ def test_mcp_server_and_external_driver_registry(tmp_path: Path) -> None:
     assert resolve_external_driver("gemini-cli").driver_name == "gemini-cli"
     assert resolve_external_driver("codex").driver_name == "codex"
     assert resolve_external_driver("http://127.0.0.1:9000/run").driver_name == "external-http-agent"
+
+
+def test_stage2_gateway_payload_guards_opus5_and_gemini4(monkeypatch) -> None:
+    import httpx
+    import ple_harness.models.providers as prov_mod
+
+    captured_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured_payloads.append({"url": url, "json": json})
+            if "/messages" in url:
+                return httpx.Response(
+                    200,
+                    json={"content": [{"type": "text", "text": '{"ok": true}'}], "usage": {"input_tokens": 5, "output_tokens": 2}},
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}], "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(prov_mod.httpx, "Client", FakeClient)
+
+    # Claude Opus 5.5 must omit temperature, set max_tokens=32000, and mark ephemeral cache_control
+    opus = resolve_model_provider("google-cloud/claude-opus-5-5")
+    opus.chat([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], temperature=0.3, json_mode=True)
+    opus_body = captured_payloads[-1]["json"]
+    assert "temperature" not in opus_body
+    assert opus_body["max_tokens"] == 32000
+    assert opus_body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert opus_body["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    # Gemini 4 must omit deprecated temperature & never send thinkingBudget
+    gem = resolve_model_provider("google-cloud/gemini-4-hydrogen")
+    gem.chat([{"role": "user", "content": "hello"}], temperature=0.2, json_mode=True)
+    gem_body = captured_payloads[-1]["json"]
+    assert "temperature" not in gem_body["generationConfig"]
+    assert "thinkingBudget" not in gem_body["generationConfig"]

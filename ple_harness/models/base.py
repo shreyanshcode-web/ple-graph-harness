@@ -122,7 +122,7 @@ class ModelProvider(ABC):
         messages: List[Dict[str, str]],
         *,
         temperature: float = 0.2,
-        max_tokens: Optional[int] = 4096,
+        max_tokens: Optional[int] = None,
         json_mode: bool = False,
         use_cache: bool = True,
     ) -> ModelResponse:
@@ -175,7 +175,7 @@ class ModelProvider(ABC):
         messages: List[Dict[str, str]],
         *,
         temperature: float = 0.1,
-        max_tokens: Optional[int] = 4096,
+        max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         resp = self.chat(
             messages,
