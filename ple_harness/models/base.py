@@ -13,14 +13,24 @@ from typing import Any, Dict, List, Optional
 class ModelUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cache_read_tokens: int = 0
     total_tokens: int = 0
     calls: int = 0
     cache_hits: int = 0
     estimated_cost_usd: float = 0.0
 
-    def add(self, prompt: int, completion: int, cost_per_1m_in: float = 0.5, cost_per_1m_out: float = 1.5) -> None:
+    def add(
+        self,
+        prompt: int,
+        completion: int,
+        *,
+        cache_read: int = 0,
+        cost_per_1m_in: float = 0.5,
+        cost_per_1m_out: float = 1.5,
+    ) -> None:
         self.prompt_tokens += max(0, prompt)
         self.completion_tokens += max(0, completion)
+        self.cache_read_tokens += max(0, cache_read)
         self.total_tokens += max(0, prompt) + max(0, completion)
         self.calls += 1
         self.estimated_cost_usd += (
@@ -31,6 +41,9 @@ class ModelUsage:
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "input_tokens": self.prompt_tokens,
+            "output_tokens": self.completion_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
             "total_tokens": self.total_tokens,
             "calls": self.calls,
             "cache_hits": self.cache_hits,
@@ -46,6 +59,7 @@ class ModelResponse:
     finish_reason: str = "stop"
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cache_read_tokens: int = 0
     cached: bool = False
     raw: Dict[str, Any] = field(default_factory=dict)
 
@@ -130,6 +144,7 @@ class ModelProvider(ABC):
                     finish_reason=cached.get("finish_reason", "stop"),
                     prompt_tokens=cached.get("prompt_tokens", 0),
                     completion_tokens=cached.get("completion_tokens", 0),
+                    cache_read_tokens=cached.get("cache_read_tokens", 0),
                     cached=True,
                 )
 
@@ -139,7 +154,7 @@ class ModelProvider(ABC):
             max_tokens=max_tokens,
             json_mode=json_mode,
         )
-        self.usage.add(resp.prompt_tokens, resp.completion_tokens)
+        self.usage.add(resp.prompt_tokens, resp.completion_tokens, cache_read=resp.cache_read_tokens)
 
         if use_cache and self.cache is not None and temperature <= 0.25 and resp.text:
             self.cache.set(
@@ -150,6 +165,7 @@ class ModelProvider(ABC):
                     "finish_reason": resp.finish_reason,
                     "prompt_tokens": resp.prompt_tokens,
                     "completion_tokens": resp.completion_tokens,
+                    "cache_read_tokens": resp.cache_read_tokens,
                 },
             )
         return resp

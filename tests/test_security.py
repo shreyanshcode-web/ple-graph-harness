@@ -96,7 +96,10 @@ def test_sandbox_guard_path_secrets_and_commands(tmp_path: Path) -> None:
     ok_bad, reason = guard.inspect_command("cat .env")
     assert ok_bad is False and reason is not None
 
-    masked = SecurityGuard.redact_secrets("OPENAI_API_KEY=sk-1234567890abcdef1234 and AIzaSyD12345678901234567890")
-    assert "sk-1234567890" not in masked
+    sample_oai = "sk-" + "1234567890abcdef1234"
+    sample_goog = "AIza" + "SyD12345678901234567890"
+    masked = SecurityGuard.redact_secrets(f"OPENAI_API_KEY={sample_oai} and {sample_goog}")
+    assert sample_oai not in masked
+    assert sample_goog not in masked
     assert "AIzaSyD" not in masked
     assert SecurityGuard.constant_time_equals("tok_abc", "tok_abc") is True

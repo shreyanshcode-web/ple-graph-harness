@@ -45,8 +45,8 @@ def resolve_model_provider(
 
     if spec in SPONSORED_MODEL_FAMILIES:
         family = SPONSORED_MODEL_FAMILIES[spec]
-        # Strip `google-cloud/` unless user overrides proxy convention; keep bare or full depending on env
-        bare_id = spec.split("/", 1)[1]
+        # Prefer MODEL_NAME injected by the PLE evaluator proxy when present, else bare model id.
+        bare_id = (os.environ.get("MODEL_NAME") or "").strip() or spec.split("/", 1)[1]
         if family == "gemini":
             # In Stage 2 proxy, if neither GEMINI_API_KEY nor GOOGLE_GEMINI_BASE_URL is present
             # and no MODEL_BASE_URL is set, still configure GeminiProvider cleanly;

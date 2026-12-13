@@ -131,7 +131,7 @@ class WebSocketTaskBridge(TaskBridge):
         }
 
     async def emit_log(self, message: str) -> None:
-        await self.send_frame({"type": "log", "message": SecurityGuard.redact_secrets(message)})
+        await self.send_frame({"type": "log", "text": SecurityGuard.redact_secrets(message)})
 
 
 async def handle_ws_connection(ws: ServerConnection, runtime: PLEHarnessRuntime) -> None:
@@ -180,7 +180,16 @@ async def handle_ws_connection(ws: ServerConnection, runtime: PLEHarnessRuntime)
             mcp_servers=mcp_servers,
             cancel_event=cancel_event,
         )
-        await bridge.send_frame({"type": "usage", **result.get("usage", {})})
+        usage_raw = result.get("usage") or {}
+        await bridge.send_frame(
+            {
+                "type": "usage",
+                "model": str(usage_raw.get("model") or runtime.config.model_api),
+                "input_tokens": max(0, int(usage_raw.get("input_tokens", usage_raw.get("prompt_tokens", 0)) or 0)),
+                "output_tokens": max(0, int(usage_raw.get("output_tokens", usage_raw.get("completion_tokens", 0)) or 0)),
+                "cache_read_tokens": max(0, int(usage_raw.get("cache_read_tokens", 0) or 0)),
+            }
+        )
         await bridge.send_frame(
             {
                 "type": "done",
@@ -257,8 +266,8 @@ async def serve_forever() -> None:
         host="0.0.0.0",
         port=port,
         max_size=16 * 1024 * 1024,
-        ping_interval=30,
-        ping_timeout=60,
+        ping_interval=None,
+        ping_timeout=None,
     ):
         print(f"[PLE-Graph-Harness] WebSocket server listening on ws://0.0.0.0:{port} (model={cfg.model_api})", flush=True)
         await stop_event.wait()

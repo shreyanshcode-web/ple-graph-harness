@@ -179,7 +179,7 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, unit_convert, footing_check, cooling_tower_npv, mcp_http, finish.\n"
+        "graph_quick_search, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -219,6 +219,7 @@ class PLEEngineeringAgent:
             cad_agent=self.cad_agent,
             session_id=session_id,
         )
+        self._mcp_sessions: Dict[str, Dict[str, Any]] = {}
 
     async def solve(
         self,
@@ -283,7 +284,7 @@ class PLEEngineeringAgent:
 
         # Phase 3: Probe MCP servers if provided by PLE evaluator (satisfies `kit check` MCP verification)
         mcp_summary = ""
-        if mcp_servers:
+        if mcp_servers and not (cancel_event is not None and cancel_event.is_set()):
             mcp_summary = await self._probe_mcp_servers(mcp_servers, bridge)
 
         # Phase 4: Native ReACT + Verification loop
@@ -313,7 +314,16 @@ class PLEEngineeringAgent:
                 break
 
             try:
-                decision = await asyncio.to_thread(self.model.chat_json, messages, temperature=0.1)
+                cancelled, decision = await self._await_with_cancel(
+                    asyncio.to_thread(self.model.chat_json, messages, temperature=0.1),
+                    cancel_event,
+                )
+                if cancelled:
+                    final_summary = final_summary or (
+                        "Task cancelled near timeout; returning best verified engineering findings.\n"
+                        + insight.to_text()[:1500]
+                    )
+                    break
             except Exception as exc:
                 await bridge.emit_log(f"Model call warning at step {step}: {SecurityGuard.redact_secrets(str(exc))}")
                 self.runtime.audit.record(
@@ -352,14 +362,23 @@ class PLEEngineeringAgent:
                 )
                 continue
 
-            tool_obs = await self._dispatch_tool(
-                action,
-                args,
-                workdir=workdir,
-                bridge=bridge,
-                deliverable_texts=deliverable_texts,
-                bim_elements=bim_elements,
+            cancelled, tool_obs = await self._await_with_cancel(
+                self._dispatch_tool(
+                    action,
+                    args,
+                    workdir=workdir,
+                    bridge=bridge,
+                    deliverable_texts=deliverable_texts,
+                    bim_elements=bim_elements,
+                ),
+                cancel_event,
             )
+            if cancelled:
+                final_summary = final_summary or (
+                    "Task cancelled near timeout; returning best verified engineering findings.\n"
+                    + insight.to_text()[:1500]
+                )
+                break
             self.updater.record_observation(
                 action_type=f"TOOL_{action.upper()}",
                 source_ref=str(args.get("path") or args.get("query") or f"step_{step}"),
@@ -447,6 +466,162 @@ class PLEEngineeringAgent:
 
         return listing + ("\n\nIngested into Graph Memory:\n" + "\n".join(ingested_preview) if ingested_preview else "")
 
+    async def _await_with_cancel(
+        self,
+        awaitable: Any,
+        cancel_event: Optional[asyncio.Event],
+    ) -> tuple[bool, Any]:
+        """Run awaitable cleanly, interrupting promptly when cancel_event fires."""
+        if cancel_event is None:
+            return False, await awaitable
+        if cancel_event.is_set():
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            return True, None
+        main_task = asyncio.ensure_future(awaitable)
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        done, _ = await asyncio.wait(
+            {main_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done and main_task not in done:
+            main_task.cancel()
+            try:
+                await asyncio.wait_for(main_task, timeout=0.05)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+            return True, None
+        cancel_task.cancel()
+        return False, await main_task
+
+    @staticmethod
+    def _parse_mcp_payload(body: str) -> Dict[str, Any]:
+        """Parse either JSON or Streamable HTTP SSE (`event: message\\ndata: {...}`) payloads."""
+        raw = (body or "").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"result": parsed}
+        except json.JSONDecodeError:
+            pass
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("data:"):
+                candidate = stripped[5:].strip()
+                if not candidate or candidate == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    continue
+        return {"raw": raw[:1000]}
+
+    @staticmethod
+    def _header_ci(headers: Optional[Dict[str, Any]], target: str) -> str:
+        if not headers:
+            return ""
+        target_l = target.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target_l:
+                return str(v)
+        return ""
+
+    async def _ensure_mcp_session(self, url: str, bridge: TaskBridge) -> Dict[str, Any]:
+        """Execute Streamable HTTP MCP `initialize` + `notifications/initialized` handshake once per URL."""
+        if url in self._mcp_sessions:
+            return self._mcp_sessions[url]
+
+        init_res = await bridge.http_call(
+            "POST",
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "ple-graph-harness", "version": "0.1.0"},
+                    },
+                }
+            ),
+        )
+        init_payload = self._parse_mcp_payload(str(init_res.get("body") or ""))
+        result_obj = init_payload.get("result") if isinstance(init_payload.get("result"), dict) else {}
+        protocol_version = str(result_obj.get("protocolVersion") or "2025-03-26")
+        session_id = self._header_ci(init_res.get("headers"), "Mcp-Session-Id")
+
+        session_info = {
+            "url": url,
+            "session_id": session_id,
+            "protocol_version": protocol_version,
+            "tools": [],
+        }
+        self._mcp_sessions[url] = session_info
+
+        notify_headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": protocol_version,
+        }
+        if session_id:
+            notify_headers["Mcp-Session-Id"] = session_id
+
+        await bridge.http_call(
+            "POST",
+            url,
+            headers=notify_headers,
+            body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        return session_info
+
+    async def _mcp_call_tool(
+        self,
+        url: str,
+        tool_name: str,
+        arguments: Optional[Dict[str, Any]],
+        bridge: TaskBridge,
+    ) -> Dict[str, Any]:
+        """Invoke a Streamable HTTP MCP tool with automatic session/SSE handling."""
+        target_url = url
+        if not target_url and self._mcp_sessions:
+            target_url = next(iter(self._mcp_sessions))
+        if not target_url:
+            return {"ok": False, "error": "No MCP server URL supplied or discovered"}
+
+        session_info = await self._ensure_mcp_session(target_url, bridge)
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": session_info["protocol_version"],
+        }
+        if session_info["session_id"]:
+            headers["Mcp-Session-Id"] = session_info["session_id"]
+
+        res = await bridge.http_call(
+            "POST",
+            target_url,
+            headers=headers,
+            body=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments or {}},
+                }
+            ),
+        )
+        payload = self._parse_mcp_payload(str(res.get("body") or ""))
+        return {"ok": bool(res.get("ok")), "status": res.get("status"), "mcp_response": payload}
+
     async def _probe_mcp_servers(self, mcp_servers: List[Dict[str, Any]], bridge: TaskBridge) -> str:
         notes: List[str] = []
         for srv in mcp_servers[:3]:
@@ -454,16 +629,32 @@ class PLEEngineeringAgent:
             if not url:
                 continue
             try:
+                session_info = await self._ensure_mcp_session(url, bridge)
+                headers: Dict[str, str] = {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": session_info["protocol_version"],
+                }
+                if session_info["session_id"]:
+                    headers["Mcp-Session-Id"] = session_info["session_id"]
+
                 res = await bridge.http_call(
                     "POST",
                     url,
-                    headers={"Content-Type": "application/json"},
-                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+                    headers=headers,
+                    body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
                 )
-                notes.append(f"MCP Server {srv.get('name', url)}: status={res.get('status')} body={str(res.get('body', ''))[:300]}")
+                payload = self._parse_mcp_payload(str(res.get("body") or ""))
+                tools = ((payload.get("result") or {}).get("tools") or []) if isinstance(payload, dict) else []
+                session_info["tools"] = tools
+                tool_names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
+                notes.append(
+                    f"MCP Server {srv.get('name', url)} (url={url}, protocol={session_info['protocol_version']}): "
+                    f"tools={tool_names} status={res.get('status')} raw={str(res.get('body', ''))[:300]}"
+                )
             except Exception as exc:
                 notes.append(f"MCP Server {url} probe error: {exc}")
-        return ("\nEXTERNAL MCP SERVERS:\n" + "\n".join(notes)) if notes else ""
+        return ("\nEXTERNAL MCP SERVERS (call with mcp_call_tool):\n" + "\n".join(notes)) if notes else ""
 
     async def _dispatch_tool(
         self,
@@ -480,64 +671,85 @@ class PLEEngineeringAgent:
             event_type=f"tool:{action}",
             payload={"args": args},
         )
-        if action == "exec":
-            return await bridge.exec_cmd(
-                str(args.get("command") or "pwd"),
-                timeout_sec=int(args.get("timeout_sec") or 120),
-            )
-        if action == "read_file":
-            rf = await bridge.read_file(str(args.get("path") or ""))
-            if rf.get("ok") and isinstance(rf.get("bytes"), (bytes, bytearray)):
-                txt = rf["bytes"].decode("utf-8", errors="replace")
-                return {"ok": True, "size": rf.get("size"), "content": txt[:16000]}
-            return rf
-        if action == "write_file":
-            path = str(args.get("path") or "output.txt")
-            content = str(args.get("content") or "")
-            res = await bridge.write_file(path, content, append=bool(args.get("append", False)))
-            if res.get("ok"):
-                deliverable_texts[path] = content
-            return res
-        if action == "graph_insight_forge":
-            return self.graph_tools.insight_forge(str(args.get("query") or "")).to_dict()
-        if action == "graph_panorama_search":
-            return self.graph_tools.panorama_search(str(args.get("query") or "")).to_dict()
-        if action == "graph_quick_search":
-            return self.graph_tools.quick_search(str(args.get("query") or "")).to_dict()
-        if action == "clash_detect_3d":
-            els = args.get("elements") or bim_elements
-            if els:
-                bim_elements[:] = els
-            return detect_3d_clashes(els, min_clearance_m=float(args.get("min_clearance_m", 0.05)))
-        if action == "physics_simulate_3d":
-            els = args.get("elements") or bim_elements
-            return simulate_physics_steps(
-                els,
-                environment=str(args.get("environment") or "earth"),
-                steps=int(args.get("steps") or 120),
-            )
-        if action == "sculta_eval_3d":
-            res = self.runtime.sculta.eval_script(
-                str(args.get("code") or ""),
-                session_id=self.session_id,
-                strict=bool(args.get("strict", True)),
-                unit=str(args.get("unit", "m")),
-            )
-            return res.to_dict()
-        if action == "unit_convert":
-            return convert_unit(float(args["value"]), str(args["from_unit"]), str(args["to_unit"]))
-        if action == "footing_check":
-            return check_footing_bearing_and_settlement(**args)
-        if action == "cooling_tower_npv":
-            return check_cooling_tower_npv(**args)
-        if action == "mcp_http":
-            return await bridge.http_call(
-                str(args.get("method") or "POST"),
-                str(args.get("url") or ""),
-                headers=args.get("headers"),
-                body=str(args.get("body") or ""),
-            )
-        return {"error": f"Unknown tool action: {action}"}
+        try:
+            if action == "exec":
+                return await bridge.exec_cmd(
+                    str(args.get("command") or "pwd"),
+                    timeout_sec=int(args.get("timeout_sec") or 120),
+                )
+            if action == "read_file":
+                rf = await bridge.read_file(str(args.get("path") or ""))
+                if rf.get("ok") and isinstance(rf.get("bytes"), (bytes, bytearray)):
+                    txt = rf["bytes"].decode("utf-8", errors="replace")
+                    return {"ok": True, "size": rf.get("size"), "content": txt[:16000]}
+                return rf
+            if action == "write_file":
+                path = str(args.get("path") or "output.txt")
+                content = str(args.get("content") or "")
+                res = await bridge.write_file(path, content, append=bool(args.get("append", False)))
+                if res.get("ok"):
+                    deliverable_texts[path] = content
+                return res
+            if action == "graph_insight_forge":
+                return self.graph_tools.insight_forge(str(args.get("query") or "")).to_dict()
+            if action == "graph_panorama_search":
+                return self.graph_tools.panorama_search(str(args.get("query") or "")).to_dict()
+            if action == "graph_quick_search":
+                return self.graph_tools.quick_search(str(args.get("query") or "")).to_dict()
+            if action == "clash_detect_3d":
+                els = args.get("elements") or bim_elements
+                if els:
+                    bim_elements[:] = els
+                return detect_3d_clashes(els, min_clearance_m=float(args.get("min_clearance_m", 0.05)))
+            if action == "physics_simulate_3d":
+                els = args.get("elements") or bim_elements
+                return simulate_physics_steps(
+                    els,
+                    environment=str(args.get("environment") or "earth"),
+                    steps=int(args.get("steps") or 120),
+                )
+            if action == "sculta_eval_3d":
+                res = self.runtime.sculta.eval_script(
+                    str(args.get("code") or ""),
+                    session_id=self.session_id,
+                    strict=bool(args.get("strict", True)),
+                    unit=str(args.get("unit", "m")),
+                )
+                return res.to_dict()
+            if action == "unit_convert":
+                return convert_unit(float(args["value"]), str(args["from_unit"]), str(args["to_unit"]))
+            if action == "footing_check":
+                return check_footing_bearing_and_settlement(**args)
+            if action == "cooling_tower_npv":
+                return check_cooling_tower_npv(**args)
+            if action == "mcp_call_tool":
+                return await self._mcp_call_tool(
+                    str(args.get("url") or ""),
+                    str(args.get("name") or ""),
+                    args.get("arguments") if isinstance(args.get("arguments"), dict) else {},
+                    bridge,
+                )
+            if action == "mcp_http":
+                url = str(args.get("url") or "")
+                hdrs = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+                if url in self._mcp_sessions:
+                    sess = self._mcp_sessions[url]
+                    hdrs["MCP-Protocol-Version"] = sess["protocol_version"]
+                    if sess.get("session_id"):
+                        hdrs["Mcp-Session-Id"] = sess["session_id"]
+                if isinstance(args.get("headers"), dict):
+                    hdrs.update({str(k): str(v) for k, v in args["headers"].items()})
+                res = await bridge.http_call(
+                    str(args.get("method") or "POST"),
+                    url,
+                    headers=hdrs,
+                    body=str(args.get("body") or ""),
+                )
+                res["parsed_json"] = self._parse_mcp_payload(str(res.get("body") or ""))
+                return res
+            return {"error": f"Unknown tool action: {action}"}
+        except Exception as exc:
+            return {"ok": False, "error": SecurityGuard.redact_secrets(str(exc))}
 
     def _sync_telemetry(self, bim_elements: List[Dict[str, Any]]) -> None:
         graph_snap = self.graph.export_visualization_graph()

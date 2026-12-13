@@ -12,6 +12,35 @@ import httpx
 from .base import ModelProvider, ModelResponse, clean_model_text
 
 
+def _retry_or_openai_fallback(
+    fn: Callable[[], httpx.Response],
+    *,
+    model_id: str,
+    api_key: str,
+    timeout_sec: float,
+    messages: List[Dict[str, str]],
+    temperature: float,
+    max_tokens: Optional[int],
+    json_mode: bool,
+) -> tuple[Optional[httpx.Response], Optional[ModelResponse]]:
+    """Run provider POST and transparently fall back to OPENAI_BASE_URL on 404/405/501 proxy mismatch."""
+    try:
+        return _retry_http(fn), None
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (404, 405, 501) and os.environ.get("OPENAI_BASE_URL"):
+            oai = OpenAICompatibleProvider(
+                model_id,
+                base_url=os.environ["OPENAI_BASE_URL"],
+                api_key=os.environ.get("OPENAI_API_KEY") or api_key,
+                cache=None,
+                timeout_sec=timeout_sec,
+            )
+            return None, oai._send_chat(
+                messages, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode
+            )
+        raise
+
+
 def _retry_http(fn: Callable[[], httpx.Response], *, attempts: int = 3) -> httpx.Response:
     last_exc: Optional[Exception] = None
     delay = 0.75
@@ -121,6 +150,7 @@ class OpenAICompatibleProvider(ModelProvider):
             finish_reason = choices[0].get("finish_reason") or "stop"
 
         usage = data.get("usage") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
         return ModelResponse(
             text=clean_model_text(text),
             model_id=self.model_id,
@@ -128,6 +158,7 @@ class OpenAICompatibleProvider(ModelProvider):
             finish_reason=finish_reason,
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             completion_tokens=int(usage.get("completion_tokens") or 0),
+            cache_read_tokens=int(prompt_details.get("cached_tokens") or usage.get("cache_read_tokens") or 0),
             raw=data,
         )
 
@@ -172,12 +203,12 @@ class GeminiProvider(ModelProvider):
         max_tokens: Optional[int],
         json_mode: bool,
     ) -> ModelResponse:
-        # If evaluator proxy exposes an OpenAI-compatible path on MODEL_BASE_URL without GOOGLE_GEMINI_BASE_URL
+        # If evaluator proxy exposes an OpenAI-compatible path on OPENAI_BASE_URL without GOOGLE_GEMINI_BASE_URL
         if os.environ.get("OPENAI_BASE_URL") and not os.environ.get("GOOGLE_GEMINI_BASE_URL"):
             oai = OpenAICompatibleProvider(
                 self.model_id,
                 base_url=os.environ["OPENAI_BASE_URL"],
-                api_key=self.api_key,
+                api_key=os.environ.get("OPENAI_API_KEY") or self.api_key,
                 cache=None,
                 timeout_sec=self.timeout_sec,
             )
@@ -220,7 +251,19 @@ class GeminiProvider(ModelProvider):
             with httpx.Client(timeout=self.timeout_sec) as client:
                 return client.post(endpoint, headers=headers, json=payload)
 
-        resp = _retry_http(_post)
+        resp, fallback = _retry_or_openai_fallback(
+            _post,
+            model_id=self.model_id,
+            api_key=self.api_key,
+            timeout_sec=self.timeout_sec,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        if fallback is not None:
+            return fallback
+        assert resp is not None
         data = resp.json()
         candidates = data.get("candidates") or []
         text = ""
@@ -238,6 +281,7 @@ class GeminiProvider(ModelProvider):
             finish_reason=finish_reason,
             prompt_tokens=int(meta.get("promptTokenCount") or 0),
             completion_tokens=int(meta.get("candidatesTokenCount") or 0),
+            cache_read_tokens=int(meta.get("cachedContentTokenCount") or 0),
             raw=data,
         )
 
@@ -309,7 +353,19 @@ class AnthropicProvider(ModelProvider):
             with httpx.Client(timeout=self.timeout_sec) as client:
                 return client.post(endpoint, headers=headers, json=payload)
 
-        resp = _retry_http(_post)
+        resp, fallback = _retry_or_openai_fallback(
+            _post,
+            model_id=self.model_id,
+            api_key=self.api_key,
+            timeout_sec=self.timeout_sec,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        if fallback is not None:
+            return fallback
+        assert resp is not None
         data = resp.json()
         blocks = data.get("content") or []
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
@@ -321,6 +377,7 @@ class AnthropicProvider(ModelProvider):
             finish_reason=str(data.get("stop_reason") or "stop"),
             prompt_tokens=int(usage.get("input_tokens") or 0),
             completion_tokens=int(usage.get("output_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
             raw=data,
         )
 
