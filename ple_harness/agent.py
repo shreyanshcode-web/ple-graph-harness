@@ -425,10 +425,21 @@ class PLEEngineeringAgent:
             self._sync_telemetry(bim_elements)
 
             messages.append({"role": "assistant", "content": json.dumps(decision)})
+            serialized_obs = json.dumps(tool_obs, default=str)
+            if len(serialized_obs) > 64_000 and isinstance(tool_obs, dict):
+                compact = {
+                    k: (
+                        {fk: str(fv)[:1500] for fk, fv in list(v.items())[:50]}
+                        if k == "files" and isinstance(v, dict)
+                        else v
+                    )
+                    for k, v in tool_obs.items()
+                }
+                serialized_obs = json.dumps(compact, default=str)[:64_000]
             messages.append(
                 {
                     "role": "user",
-                    "content": f"TOOL_RESULT ({action}):\n{json.dumps(tool_obs, default=str)[:6000]}",
+                    "content": f"TOOL_RESULT ({action}):\n{serialized_obs}",
                 }
             )
         else:
@@ -792,7 +803,8 @@ class PLEEngineeringAgent:
                         continue
                     rf = await bridge.read_file(p)
                     if rf.get("ok") and isinstance(rf.get("bytes"), (bytes, bytearray)):
-                        contents[p] = rf["bytes"].decode("utf-8", errors="replace")[:8000]
+                        cap = 6000 if p.lower().endswith((".csv", ".json")) else (1200 if len(paths) > 20 else 4000)
+                        contents[p] = rf["bytes"].decode("utf-8", errors="replace")[:cap]
                 return {"ok": True, "count": len(contents), "files": contents}
             if action == "write_file":
                 path = str(args.get("path") or "output.txt")

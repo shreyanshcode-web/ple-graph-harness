@@ -343,7 +343,7 @@ class PLEAutonomousHarnessModel(ModelProvider):
         all_circuits = params.get("_all_circuits") or []
         is_lv_switchboard = (
             len(all_circuits) > 1
-            or any(k in combined_low for k in ("32 feeders", "branch circuits", "switchboard", "lv cable sizing", "lv_cable_sizing", "feeder layout"))
+            or any(k in combined_low for k in ("32 feeders", "branch circuit", "branch circuits", "lv cable sizing", "lv_cable_sizing", "feeder layout", "feeder_schedule"))
         )
         is_electrical = is_lv_switchboard or any(k in combined_low for k in ("cable", "feeder", "vdrop", "voltage_drop", "voltage drop", "480v", "nec 210", "ampacity", "load_amps"))
         is_cooling_lcc = (
@@ -531,7 +531,12 @@ class PLEAutonomousHarnessModel(ModelProvider):
             }
 
         if has_cad and "export_ifc4" not in ran_actions:
-            req_ifcs = [m.group(1) for m in _TARGET_PATH_RE.finditer(instruction) if m.group(1).lower().endswith(".ifc")]
+            req_ifcs = [
+                m.group(1)
+                for m in _TARGET_PATH_RE.finditer(instruction)
+                if ("/" in m.group(1) or m.group(1).lower().startswith("deliverables"))
+                and m.group(1).lower().endswith(".ifc")
+            ]
             ifc_target = req_ifcs[0] if req_ifcs else ("deliverables/site_layout.ifc" if is_civil_site else "deliverables/routed_model.ifc")
             return {
                 "thought": f"Export clash-free engineered BIM model to Industry Foundation Classes (IFC4) at {ifc_target}.",
