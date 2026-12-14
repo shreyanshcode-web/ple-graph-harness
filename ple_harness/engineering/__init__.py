@@ -27,9 +27,13 @@ from .solvers import (
     check_lv_cable_sizing_and_vdrop,
     check_spillway_hydraulics,
     convert_unit,
+    design_civil_site_and_wetland_layout,
+    design_roof_deck_and_joists,
     detect_3d_clashes,
     export_elements_to_ifc4,
+    optimize_cooling_tower_plant_lcc,
     optimize_footing_dimensions,
+    size_lv_switchboard_and_feeders,
 )
 from .verifier import AuditIssue, EngineeringVerifier, VerificationReport
 
@@ -57,10 +61,13 @@ __all__ = [
     "deep_parse_obj",
     "deep_parse_sculta_source",
     "deep_parse_stl",
+    "design_civil_site_and_wetland_layout",
+    "design_roof_deck_and_joists",
     "detect_3d_clashes",
     "encode_cad_context_for_model",
     "export_elements_to_ifc4",
     "extract_cad_state_features",
+    "optimize_cooling_tower_plant_lcc",
     "optimize_footing_dimensions",
     "parse_dxf_ascii",
     "parse_engineering_file",
@@ -68,4 +75,5 @@ __all__ = [
     "parse_sculta_diagnostics",
     "read_text_auto",
     "simulate_physics_steps",
+    "size_lv_switchboard_and_feeders",
 ]

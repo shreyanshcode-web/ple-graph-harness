@@ -22,8 +22,12 @@ from ..engineering.solvers import (
     check_lv_cable_sizing_and_vdrop,
     check_spillway_hydraulics,
     convert_unit,
+    design_civil_site_and_wetland_layout,
+    design_roof_deck_and_joists,
     detect_3d_clashes,
+    optimize_cooling_tower_plant_lcc,
     optimize_footing_dimensions,
+    size_lv_switchboard_and_feeders,
 )
 from ..memory.graph_tools import GraphMemoryTools
 from ..memory.updater import GraphMemoryUpdater
@@ -79,6 +83,10 @@ class PLEMemoryMCPServer:
             "footing_check": self._tool_footing_check,
             "footing_optimize": self._tool_footing_optimize,
             "diaphragm_shear_check": self._tool_diaphragm_check,
+            "roof_deck_design": self._tool_roof_deck_design,
+            "civil_site_layout": self._tool_civil_site_layout,
+            "lv_switchboard_size": self._tool_lv_switchboard_size,
+            "cooling_tower_lcc_optimize": self._tool_cooling_tower_lcc_optimize,
             "spillway_check": self._tool_spillway_check,
             "lv_cable_sizing_check": self._tool_lv_cable_check,
             "cooling_tower_npv": self._tool_cooling_npv,
@@ -377,6 +385,26 @@ class PLEMemoryMCPServer:
                     "required": ["load_amps", "length_m"],
                 },
             },
+            {
+                "name": "roof_deck_design",
+                "description": "Design structural steel roof deck, SJI joists, ASCE 7 snow drift & lateral diaphragm shear.",
+                "inputSchema": {"type": "object", "properties": {"roof_length_m": {"type": "number"}, "roof_width_m": {"type": "number"}, "ground_snow_pg_kpa": {"type": "number"}}},
+            },
+            {
+                "name": "civil_site_layout",
+                "description": "Optimize civil campus site layout with wetland buffer setback, cut/fill grading, utility routing, and IFC4 export.",
+                "inputSchema": {"type": "object", "properties": {"site_width_m": {"type": "number"}, "site_depth_m": {"type": "number"}, "wetland_buffer_m": {"type": "number"}}},
+            },
+            {
+                "name": "lv_switchboard_size",
+                "description": "Size LV switchboard bus and all 32+ feeder/branch circuits for NEC continuous ampacity and <=3%/<=5% voltage drop.",
+                "inputSchema": {"type": "object", "properties": {"circuits": {"type": "array", "items": {"type": "object"}}, "main_voltage_v": {"type": "number"}}},
+            },
+            {
+                "name": "cooling_tower_lcc_optimize",
+                "description": "Optimize cooling-tower heat-rejection plant for N+1 capacity, wet-bulb approach, energy/water OPEX & 25-yr LCC.",
+                "inputSchema": {"type": "object", "properties": {"peak_heat_rejection_kw": {"type": "number"}, "horizon_years": {"type": "integer"}}},
+            },
         ]
 
     def handle_rpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -600,6 +628,18 @@ class PLEMemoryMCPServer:
 
     def _tool_diaphragm_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return check_diaphragm_and_shear_wall(**{k: float(v) for k, v in args.items()})
+
+    def _tool_roof_deck_design(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return design_roof_deck_and_joists(**args)
+
+    def _tool_civil_site_layout(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return design_civil_site_and_wetland_layout(**args)
+
+    def _tool_lv_switchboard_size(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return size_lv_switchboard_and_feeders(**args)
+
+    def _tool_cooling_tower_lcc_optimize(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return optimize_cooling_tower_plant_lcc(**args)
 
     def _tool_spillway_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return check_spillway_hydraulics(**{k: float(v) for k, v in args.items()})

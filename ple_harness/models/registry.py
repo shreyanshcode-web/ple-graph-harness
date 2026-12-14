@@ -11,6 +11,7 @@ from .harness_model import PLEAutonomousHarnessModel
 from .providers import (
     AnthropicProvider,
     GeminiProvider,
+    HuggingFaceKaggleProvider,
     MockEchoProvider,
     OpenAICompatibleProvider,
 )
@@ -29,6 +30,10 @@ def resolve_model_provider(
     - `google-cloud/gemini-4-hydrogen` -> GeminiProvider (or proxy OpenAI-compat if only OPENAI_BASE_URL set)
     - `google-cloud/claude-opus-5-5` -> AnthropicProvider
     - `google-cloud/gpt-oss-120b` -> OpenAICompatibleProvider
+    - `huggingface/Qwen/Qwen2.5-Coder-3B-Instruct` -> HuggingFaceKaggleProvider
+    - `kaggle/google/gemma-4/Transformers/gemma-4-e2b-it` -> HuggingFaceKaggleProvider
+    - `kaggle-hf/ple-cad-grpo-v1` -> HuggingFaceKaggleProvider
+    - `ple-harness/cad-solver-v1` -> PLEAutonomousHarnessModel
     - `gemini/gemini-2.5-pro` -> GeminiProvider
     - `anthropic/claude-sonnet-4-5` -> AnthropicProvider
     - `openai/gpt-4.1` -> OpenAICompatibleProvider
@@ -45,6 +50,8 @@ def resolve_model_provider(
         return MockEchoProvider(spec, cache=cache)
     if lower.startswith("ple-harness/"):
         return PLEAutonomousHarnessModel(spec, cache=cache)
+    if lower.startswith(("huggingface/", "hf/", "kaggle/", "kaggle-hf/")):
+        return HuggingFaceKaggleProvider(spec, base_url=base_url, api_key=api_key, cache=cache)
 
     if spec in SPONSORED_MODEL_FAMILIES:
         family = SPONSORED_MODEL_FAMILIES[spec]

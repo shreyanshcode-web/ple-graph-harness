@@ -197,8 +197,137 @@ def _make_sculta_mesh_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
     }
 
 
+def _make_roof_deck_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
+    span_m = round(rng.uniform(10.0, 15.0), 1)
+    objs = [
+        {
+            "id": f"ROOF_DECK_{idx}",
+            "name": f"Steel Roof Deck & Joists #{idx}",
+            "shape": "truss",
+            "discipline": "structural",
+            "category": "beam",
+            "material_type": "steel",
+            "body_type": "static",
+            "min_xyz": [0.0, 4.0, 0.0],
+            "max_xyz": [span_m, 4.7, 24.0],
+            "code_ref": "ASCE 7 / SDI / SJI",
+        }
+    ]
+    return {
+        "task_id": f"ple-cad-roof-deck-{idx}",
+        "discipline": "structural",
+        "environment": "wind_tunnel" if idx % 2 == 0 else "seismic",
+        "optimal_action": "upsize_structural_member",
+        "cad_formats": ["dxf", "ifc", "pdf"],
+        "units_detected": ["kPa", "kN/m", "m"],
+        "codes_detected": ["ASCE 7", "AISC 360", "SDI", "SJI"],
+        "prompt": (
+            f"Roof Deck Design Task {idx}: Select SDI steel roof deck & SJI K-series joists for gravity, "
+            f"parapet snow drift, and lateral diaphragm shear over span {span_m}m."
+        ),
+        "objects": objs,
+        "reference_fix": {"verify_snow_drift_and_shear": True},
+    }
+
+
+def _make_civil_site_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
+    objs = [
+        {
+            "id": f"SITE_BLDG_{idx}",
+            "name": f"Campus Building Pad #{idx}",
+            "shape": "box",
+            "discipline": "civil",
+            "category": "footing",
+            "material_type": "concrete",
+            "body_type": "static",
+            "min_xyz": [82.0, 0.0, 12.0],
+            "max_xyz": [114.0, 9.5, 34.0],
+            "code_ref": "IBC 2024 / ISO 16739 IFC4",
+        }
+    ]
+    return {
+        "task_id": f"ple-cad-civil-site-{idx}",
+        "discipline": "civil",
+        "environment": "flood",
+        "optimal_action": "elevate_on_flood_plinth",
+        "cad_formats": ["ifc", "dxf", "json"],
+        "units_detected": ["m", "m3"],
+        "codes_detected": ["ASCE 24", "IBC 2024", "Clean Water Act"],
+        "prompt": (
+            f"Site Design Task {idx}: Campus & 15.24m wetland buffer layout (IFC4) with cut/fill earthwork grading "
+            "and clash-free stormwater/potable utility trenches."
+        ),
+        "objects": objs,
+        "reference_fix": {"wetland_encroachment": False, "export_ifc": True},
+    }
+
+
+def _make_lv_feeder_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
+    objs = [
+        {
+            "id": f"SWBD_LV_{idx}",
+            "name": f"Main Switchboard 32-Feeder Rack #{idx}",
+            "shape": "box",
+            "discipline": "electrical",
+            "category": "panel",
+            "material_type": "copper",
+            "body_type": "static",
+            "min_xyz": [1.0, 0.0, 1.0],
+            "max_xyz": [4.2, 2.3, 2.2],
+            "code_ref": "NEC 210.19 / 310.16",
+        }
+    ]
+    return {
+        "task_id": f"ple-cad-lv-feeders-{idx}",
+        "discipline": "electrical",
+        "environment": "earth",
+        "optimal_action": "verify_code_and_units",
+        "cad_formats": ["csv", "dxf", "pdf"],
+        "units_detected": ["A", "V", "ft", "m"],
+        "codes_detected": ["NEC 210.19", "NEC 310.16"],
+        "prompt": (
+            f"LV Cable Sizing Task {idx}: Design switchboard and feeder layout for 32 feeders & branch circuits "
+            "satisfying 125% continuous ampacity and <=3%/<=5% voltage-drop limits."
+        ),
+        "objects": objs,
+        "reference_fix": {"circuits": 32, "max_combined_vdrop_pct": 5.0},
+    }
+
+
+def _make_cooling_tower_lcc_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
+    objs = [
+        {
+            "id": f"CT_PLANT_{idx}",
+            "name": f"N+1 VFD Cooling-Tower Cell Array #{idx}",
+            "shape": "cooling_tower",
+            "discipline": "mechanical",
+            "category": "equipment",
+            "material_type": "steel",
+            "body_type": "static",
+            "min_xyz": [2.0, 0.0, 3.0],
+            "max_xyz": [5.2, 4.4, 6.2],
+            "code_ref": "ASHRAE 90.1 / CTI STD-201",
+        }
+    ]
+    return {
+        "task_id": f"ple-cad-cooling-lcc-{idx}",
+        "discipline": "mechanical",
+        "environment": "earth",
+        "optimal_action": "direct_solver_finalize",
+        "cad_formats": ["csv", "json", "ifc"],
+        "units_detected": ["kW", "C", "m3", "usd"],
+        "codes_detected": ["ASHRAE 90.1", "CTI STD-201"],
+        "prompt": (
+            f"Cooling-Tower LCC Task {idx}: Optimize heat-rejection plant N+1 capacity, wet-bulb approach, "
+            "fan/pump energy & makeup water over 25-yr life-cycle cost."
+        ),
+        "objects": objs,
+        "reference_fix": {"horizon_years": 25, "n_plus_1": True},
+    }
+
+
 def build_cad_rl_training_corpus(*, count: int = 120, seed: int = 42) -> List[Dict[str, Any]]:
-    """Generate balanced multi-discipline CAD/BIM RL training scenarios."""
+    """Generate balanced multi-discipline CAD/BIM + 4-benchmark RL training scenarios."""
     rng = random.Random(seed)
     builders = (
         _make_mep_clash_scenario,
@@ -206,6 +335,10 @@ def build_cad_rl_training_corpus(*, count: int = 120, seed: int = 42) -> List[Di
         _make_seismic_tower_scenario,
         _make_electrical_unit_scenario,
         _make_sculta_mesh_scenario,
+        _make_roof_deck_scenario,
+        _make_civil_site_scenario,
+        _make_lv_feeder_scenario,
+        _make_cooling_tower_lcc_scenario,
     )
     records: List[Dict[str, Any]] = []
     for idx in range(count):

@@ -30,9 +30,13 @@ from .engineering.solvers import (
     check_lv_cable_sizing_and_vdrop,
     check_spillway_hydraulics,
     convert_unit,
+    design_civil_site_and_wetland_layout,
+    design_roof_deck_and_joists,
     detect_3d_clashes,
     export_elements_to_ifc4,
+    optimize_cooling_tower_plant_lcc,
     optimize_footing_dimensions,
+    size_lv_switchboard_and_feeders,
 )
 from .engineering.verifier import EngineeringVerifier
 from .memory.graph_engine import LocalTemporalGraph
@@ -190,8 +194,9 @@ class PLEEngineeringAgent:
         "4. Write deliverables cleanly to the workspace (`write_file`) and verify they exist before finishing.\n\n"
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
-        "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
+        "Available actions: exec, read_file, batch_read_workspace, write_file, graph_insight_forge, graph_panorama_search, "
         "graph_quick_search, vector_search, vector_upsert, cad_deep_inspect, rl_policy_optimize, "
+        "roof_deck_design, civil_site_layout, lv_switchboard_size, cooling_tower_lcc_optimize, "
         "diaphragm_shear_check, footing_optimize, spillway_check, lv_cable_sizing_check, export_ifc4, "
         "clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, "
         "footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
@@ -462,22 +467,22 @@ class PLEEngineeringAgent:
                 p.relative_to(wd_path).as_posix()
                 for p in wd_path.rglob("*")
                 if p.is_file() and not any(part.startswith(".") for part in p.relative_to(wd_path).parts)
-            )[:40]
+            )[:120]
             listing = "\n".join(lines)
         else:
             py_cmd = (
                 "import pathlib; "
                 "print('\\n'.join(sorted(p.as_posix() for p in pathlib.Path('.').rglob('*') "
-                "if p.is_file() and not any(x.startswith('.') for x in p.parts))[:40]))"
+                "if p.is_file() and not any(x.startswith('.') for x in p.parts))[:120]))"
             )
             res = await bridge.exec_cmd(
                 f'python3 -c "{py_cmd}" || python -c "{py_cmd}" || find . -maxdepth 3 -not -path "*/.*" -type f',
                 timeout_sec=20,
             )
             listing = (res.get("output") or "").strip()
-            lines = [ln.strip() for ln in listing.splitlines() if ln.strip()][:40]
+            lines = [ln.strip() for ln in listing.splitlines() if ln.strip()][:120]
 
-        # Read up to 16 CAD/BIM/spec/table files immediately into Graph Memory & Vector DB
+        # Read up to 60 CAD/BIM/spec/table files immediately into Graph Memory & Vector DB (handles 30-50+ file bundles)
         supported_exts = (
             ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".pdf",
             ".ifc", ".step", ".stp", ".dxf", ".stl", ".obj", ".glb", ".sculta",
@@ -491,9 +496,11 @@ class PLEEngineeringAgent:
 
         for candidate in lines:
             clean_name = candidate.lstrip("./")
+            if clean_name.startswith("deliverables/"):
+                continue
             if not any(clean_name.lower().endswith(ext) for ext in supported_exts):
                 continue
-            if len(ingested_preview) >= 16:
+            if len(ingested_preview) >= 60:
                 break
             rf = await bridge.read_file(clean_name)
             if not rf.get("ok"):
@@ -777,6 +784,16 @@ class PLEEngineeringAgent:
                     txt = rf["bytes"].decode("utf-8", errors="replace")
                     return {"ok": True, "size": rf.get("size"), "content": txt[:16000]}
                 return rf
+            if action == "batch_read_workspace":
+                paths = [str(p) for p in (args.get("paths") or [])][:64]
+                contents: Dict[str, str] = {}
+                for p in paths:
+                    if p in [k for k in contents]:
+                        continue
+                    rf = await bridge.read_file(p)
+                    if rf.get("ok") and isinstance(rf.get("bytes"), (bytes, bytearray)):
+                        contents[p] = rf["bytes"].decode("utf-8", errors="replace")[:8000]
+                return {"ok": True, "count": len(contents), "files": contents}
             if action == "write_file":
                 path = str(args.get("path") or "output.txt")
                 content = str(args.get("content") or "")
@@ -886,6 +903,30 @@ class PLEEngineeringAgent:
                 return optimize_footing_dimensions(**args)
             if action == "diaphragm_shear_check":
                 return check_diaphragm_and_shear_wall(**args)
+            if action == "roof_deck_design":
+                out = design_roof_deck_and_joists(**args)
+                if isinstance(out.get("bim_elements"), list) and out["bim_elements"]:
+                    bim_elements[:] = out["bim_elements"]
+                    self._sync_telemetry(bim_elements)
+                return out
+            if action == "civil_site_layout":
+                out = design_civil_site_and_wetland_layout(**args)
+                if isinstance(out.get("bim_elements"), list) and out["bim_elements"]:
+                    bim_elements[:] = out["bim_elements"]
+                    self._sync_telemetry(bim_elements)
+                return out
+            if action == "lv_switchboard_size":
+                out = size_lv_switchboard_and_feeders(**args)
+                if isinstance(out.get("bim_elements"), list) and out["bim_elements"]:
+                    bim_elements[:] = out["bim_elements"]
+                    self._sync_telemetry(bim_elements)
+                return out
+            if action == "cooling_tower_lcc_optimize":
+                out = optimize_cooling_tower_plant_lcc(**args)
+                if isinstance(out.get("bim_elements"), list) and out["bim_elements"]:
+                    bim_elements[:] = out["bim_elements"]
+                    self._sync_telemetry(bim_elements)
+                return out
             if action == "spillway_check":
                 return check_spillway_hydraulics(**args)
             if action == "lv_cable_sizing_check":

@@ -500,6 +500,173 @@ class AnthropicProvider(ModelProvider):
         )
 
 
+class HuggingFaceKaggleProvider(ModelProvider):
+    """Unified HuggingFace Hub + Kaggle Models (+ Distilled GRPO Checkpoint) Provider.
+
+    Supports:
+    - Live HuggingFace Inference Router (`https://router.huggingface.co/v1`) when `HF_TOKEN`/`HUGGINGFACE_HUB_TOKEN` is set
+    - Local downloaded HuggingFace / KaggleHub / QLoRA PEFT checkpoints when `transformers` + `PLE_LOCAL_HF_MODEL_DIR` exist
+    - Zero-token offline fallback powered by the Kaggle GRPO RL checkpoint (`ple_cad_rl_policy.npz`) + `PLEAutonomousHarnessModel`
+    """
+
+    def __init__(
+        self,
+        model_id: str = "kaggle-hf/ple-cad-grpo-v1",
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        cache: Any = None,
+        timeout_sec: float = 120.0,
+    ) -> None:
+        super().__init__(model_id, cache=cache)
+        from ..rl.policy_engine import resolve_kaggle_hf_model_pair
+
+        self.pair = resolve_kaggle_hf_model_pair(model_id)
+        self.kaggle_model = self.pair["kaggle_model"]
+        self.huggingface_repo_id = self.pair["huggingface_repo_id"]
+        self.fallback_hf_repo_id = self.pair["fallback_hf_repo_id"]
+        self.base_url = (
+            base_url
+            or os.environ.get("HF_INFERENCE_BASE_URL")
+            or os.environ.get("HUGGINGFACE_BASE_URL")
+            or "https://router.huggingface.co/v1"
+        ).rstrip("/")
+        self.api_key = (
+            api_key
+            or os.environ.get("HF_TOKEN")
+            or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+            or os.environ.get("HUGGINGFACE_API_KEY")
+            or ""
+        ).strip()
+        self.timeout_sec = timeout_sec
+        self._local_pipeline: Any = None
+        self._offline_planner: Any = None
+
+    @property
+    def provider_name(self) -> str:
+        return "huggingface-kaggle"
+
+    def _get_offline_planner(self) -> Any:
+        if self._offline_planner is None:
+            from .harness_model import PLEAutonomousHarnessModel
+
+            self._offline_planner = PLEAutonomousHarnessModel(
+                f"ple-harness/cad-solver-v1 ({self.huggingface_repo_id})",
+                cache=None,
+            )
+        return self._offline_planner
+
+    def _try_local_transformers(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+    ) -> Optional[ModelResponse]:
+        local_dir = (
+            os.environ.get("PLE_LOCAL_HF_MODEL_DIR")
+            or ("/kaggle/working/lora_cad_grpo" if os.path.isdir("/kaggle/working/lora_cad_grpo") else "")
+        ).strip()
+        if not local_dir or not os.path.isdir(local_dir):
+            return None
+        try:
+            import torch  # type: ignore
+            from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+
+            if self._local_pipeline is None:
+                tok = AutoTokenizer.from_pretrained(local_dir, trust_remote_code=True)
+                mdl = AutoModelForCausalLM.from_pretrained(local_dir, trust_remote_code=True)
+                self._local_pipeline = (tok, mdl)
+            tok, mdl = self._local_pipeline
+            prompt = "\n".join(f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in messages) + "\nASSISTANT:"
+            inputs = tok(prompt, return_tensors="pt")
+            with torch.no_grad():
+                out = mdl.generate(
+                    **inputs,
+                    max_new_tokens=max_tokens or 512,
+                    do_sample=(temperature > 0.05),
+                    temperature=max(0.1, temperature) if temperature > 0.05 else 1.0,
+                )
+            gen_ids = out[0][inputs["input_ids"].shape[-1] :]
+            text = tok.decode(gen_ids, skip_special_tokens=True)
+            return ModelResponse(
+                text=clean_model_text(text),
+                model_id=self.model_id,
+                provider=self.provider_name,
+                finish_reason="stop",
+                prompt_tokens=int(inputs["input_ids"].shape[-1]),
+                completion_tokens=int(len(gen_ids)),
+                raw={"backend": "local-transformers", "kaggle_model": self.kaggle_model, "huggingface_repo_id": self.huggingface_repo_id},
+            )
+        except Exception:
+            return None
+
+    def _send_chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: Optional[int],
+        json_mode: bool,
+    ) -> ModelResponse:
+        # 1. Prefer locally mounted Kaggle / HuggingFace Transformers checkpoint if present
+        local_resp = self._try_local_transformers(messages, temperature=temperature, max_tokens=max_tokens)
+        if local_resp is not None:
+            return local_resp
+
+        # 2. If HF token (or explicit custom HF_INFERENCE_BASE_URL) is available, call HuggingFace Inference Router
+        if self.api_key or os.environ.get("HF_INFERENCE_BASE_URL"):
+            for repo_cand in (self.huggingface_repo_id, self.fallback_hf_repo_id):
+                try:
+                    oai = OpenAICompatibleProvider(
+                        repo_cand,
+                        base_url=self.base_url,
+                        api_key=self.api_key or "hf-local-router",
+                        cache=None,
+                        timeout_sec=self.timeout_sec,
+                    )
+                    resp = oai._send_chat(
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=json_mode,
+                    )
+                    resp.provider = self.provider_name
+                    resp.model_id = f"hf/{repo_cand}"
+                    resp.raw = {
+                        **(resp.raw or {}),
+                        "backend": "huggingface-router",
+                        "kaggle_model": self.kaggle_model,
+                        "huggingface_repo_id": repo_cand,
+                    }
+                    return resp
+                except Exception:
+                    if repo_cand == self.fallback_hf_repo_id:
+                        break
+
+        # 3. Deterministic offline GRPO checkpoint + autonomous domain solver fallback
+        planner = self._get_offline_planner()
+        plan_resp = planner._send_chat(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        return ModelResponse(
+            text=plan_resp.text,
+            model_id=self.model_id,
+            provider=self.provider_name,
+            finish_reason=plan_resp.finish_reason,
+            prompt_tokens=plan_resp.prompt_tokens,
+            completion_tokens=plan_resp.completion_tokens,
+            raw={
+                "backend": "kaggle-grpo-distilled-planner",
+                "kaggle_model": self.kaggle_model,
+                "huggingface_repo_id": self.huggingface_repo_id,
+            },
+        )
+
+
 class MockEchoProvider(ModelProvider):
     """Deterministic zero-key provider for offline smoke tests, CI, and ablation replays."""
 

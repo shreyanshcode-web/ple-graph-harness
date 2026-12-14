@@ -24,6 +24,7 @@ from .rewards import compute_cad_rl_reward
 KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
     "google/gemma-4/Transformers/gemma-4-e2b-it": {
         "family": "gemma-4",
+        "huggingface_model_id": "google/gemma-4-E2B-it",
         "params": "2.3B effective (5.1B total)",
         "modalities": ["text", "image", "audio", "cad_json"],
         "kaggle_dataset": "google/gemma-4",
@@ -32,6 +33,7 @@ KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
     },
     "google/gemma-4/Transformers/gemma-4-e4b-it": {
         "family": "gemma-4",
+        "huggingface_model_id": "google/gemma-4-E4B-it",
         "params": "4.5B effective (8B total)",
         "modalities": ["text", "image", "audio", "cad_json"],
         "kaggle_dataset": "google/gemma-4",
@@ -40,6 +42,7 @@ KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
     },
     "google/gemma-4/Transformers/gemma-4-26b-a4b-it": {
         "family": "gemma-4-moe",
+        "huggingface_model_id": "google/gemma-4-26B-A4B-it",
         "params": "26B total / 4B active MoE",
         "modalities": ["text", "image", "cad_json"],
         "kaggle_dataset": "google/gemma-4",
@@ -48,6 +51,7 @@ KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
     },
     "qwen-lm/qwen2.5-coder/Transformers/3b-instruct": {
         "family": "qwen2.5-coder",
+        "huggingface_model_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
         "params": "3B",
         "modalities": ["text", "sculta", "cadquery", "ifc_step"],
         "kaggle_dataset": "qwen-lm/qwen2.5-coder",
@@ -56,6 +60,7 @@ KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
     },
     "qwen-lm/qwen2.5-coder/Transformers/7b-instruct": {
         "family": "qwen2.5-coder",
+        "huggingface_model_id": "Qwen/Qwen2.5-Coder-7B-Instruct",
         "params": "7B",
         "modalities": ["text", "sculta", "cadquery", "ifc_step"],
         "kaggle_dataset": "qwen-lm/qwen2.5-coder",
@@ -63,6 +68,60 @@ KAGGLE_PRETRAINED_MODELS: Dict[str, Dict[str, Any]] = {
         "notes": "Strong multi-step CAD solver and IFC/DXF repair accuracy under QLoRA GRPO.",
     },
 }
+
+KAGGLE_TO_HF_MODEL_MAP: Dict[str, str] = {
+    k: v["huggingface_model_id"] for k, v in KAGGLE_PRETRAINED_MODELS.items()
+}
+HF_TO_KAGGLE_MODEL_MAP: Dict[str, str] = {
+    v.lower(): k for k, v in KAGGLE_TO_HF_MODEL_MAP.items()
+}
+
+
+def resolve_kaggle_hf_model_pair(spec: str) -> Dict[str, str]:
+    """Resolve any Kaggle model handle, HuggingFace repo ID, or shorthand to both identifiers."""
+    clean = (spec or "").strip()
+    for prefix in ("kaggle-hf/", "huggingface/", "kaggle/", "hf/"):
+        if clean.lower().startswith(prefix):
+            clean = clean[len(prefix) :]
+            break
+
+    low = clean.lower()
+    if low in ("", "ple-cad-grpo-v1", "ple-cad-grpo", "default"):
+        return {
+            "kaggle_model": "google/gemma-4/Transformers/gemma-4-e2b-it",
+            "huggingface_repo_id": "google/gemma-4-E2B-it",
+            "fallback_hf_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+        }
+    for k_handle, hf_id in KAGGLE_TO_HF_MODEL_MAP.items():
+        if low == k_handle.lower():
+            return {
+                "kaggle_model": k_handle,
+                "huggingface_repo_id": hf_id,
+                "fallback_hf_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+                "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+            }
+    if low in HF_TO_KAGGLE_MODEL_MAP:
+        k_handle = HF_TO_KAGGLE_MODEL_MAP[low]
+        return {
+            "kaggle_model": k_handle,
+            "huggingface_repo_id": KAGGLE_TO_HF_MODEL_MAP[k_handle],
+            "fallback_hf_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+        }
+    if "qwen2.5-coder-3b" in low:
+        return {
+            "kaggle_model": "qwen-lm/qwen2.5-coder/Transformers/3b-instruct",
+            "huggingface_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "fallback_hf_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+            "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+        }
+    return {
+        "kaggle_model": clean if "/Transformers/" in clean else "google/gemma-4/Transformers/gemma-4-e2b-it",
+        "huggingface_repo_id": clean if "/" in clean and "/Transformers/" not in clean else "Qwen/Qwen2.5-Coder-3B-Instruct",
+        "fallback_hf_repo_id": "Qwen/Qwen2.5-Coder-3B-Instruct",
+        "kaggle_kernel": "shreyanshsingh7777/ple-cad-grpo-reinforcement-learning-trainer",
+    }
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -206,10 +265,13 @@ class CADRLPolicyEngine:
         self.actions = list(CANONICAL_ACTIONS)
         self.num_actions = len(self.actions)
         self.kaggle_base_model = kaggle_base_model
+        pair = resolve_kaggle_hf_model_pair(kaggle_base_model)
+        self.huggingface_model_id = pair["huggingface_repo_id"]
         self.training_metrics: Dict[str, Any] = {
             "trained": False,
             "algorithm": "GRPO (Group Relative Policy Optimization)",
             "kaggle_base_model": kaggle_base_model,
+            "huggingface_model_id": self.huggingface_model_id,
             "pre_accuracy": 0.0,
             "post_accuracy": 0.0,
             "mean_reward_pre": 0.0,
@@ -386,6 +448,7 @@ class CADRLPolicyEngine:
             "trained": True,
             "algorithm": "GRPO (Group Relative Policy Optimization)",
             "kaggle_base_model": self.kaggle_base_model,
+            "huggingface_model_id": self.huggingface_model_id,
             "epochs": epochs,
             "group_size": group_size,
             "train_samples": len(train_set),
@@ -506,6 +569,7 @@ class CADRLPolicyEngine:
             "policy_info": {
                 "trained": bool(self.training_metrics.get("trained")),
                 "kaggle_base_model": self.kaggle_base_model,
+                "huggingface_model_id": self.huggingface_model_id,
                 "post_accuracy": self.training_metrics.get("post_accuracy", 0.0),
             },
         }

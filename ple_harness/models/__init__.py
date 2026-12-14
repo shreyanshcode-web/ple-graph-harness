@@ -5,6 +5,7 @@ from .harness_model import PLEAutonomousHarnessModel
 from .providers import (
     AnthropicProvider,
     GeminiProvider,
+    HuggingFaceKaggleProvider,
     MockEchoProvider,
     OpenAICompatibleProvider,
 )
@@ -13,6 +14,7 @@ from .registry import resolve_model_provider
 __all__ = [
     "AnthropicProvider",
     "GeminiProvider",
+    "HuggingFaceKaggleProvider",
     "MockEchoProvider",
     "ModelProvider",
     "ModelResponse",
