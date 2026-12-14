@@ -216,7 +216,7 @@ def _make_roof_deck_scenario(idx: int, rng: random.Random) -> Dict[str, Any]:
     return {
         "task_id": f"ple-cad-roof-deck-{idx}",
         "discipline": "structural",
-        "environment": "wind_tunnel" if idx % 2 == 0 else "seismic",
+        "environment": "wind_tunnel",
         "optimal_action": "upsize_structural_member",
         "cad_formats": ["dxf", "ifc", "pdf"],
         "units_detected": ["kPa", "kN/m", "m"],

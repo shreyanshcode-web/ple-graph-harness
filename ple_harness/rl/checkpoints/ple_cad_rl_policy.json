@@ -1,6 +1,6 @@
 {
   "weights_file": "ple_cad_rl_policy.npz",
-  "sha256": "443b1c0f0645a2d4ee59d7f30b81e75c6603a31c1fc82bf507192f01d38c8512",
+  "sha256": "29180a1f73d9545fae113fdd9d4759eb9d4de8126fc0717f0f0a2bfda7f473a6",
   "actions": [
     "reroute_below_soffit",
     "elevate_on_flood_plinth",
@@ -16,42 +16,43 @@
   "trained": true,
   "algorithm": "GRPO (Group Relative Policy Optimization)",
   "kaggle_base_model": "google/gemma-4/Transformers/gemma-4-e2b-it",
-  "epochs": 64,
-  "group_size": 4,
-  "train_samples": 144,
-  "eval_samples": 36,
+  "huggingface_model_id": "google/gemma-4-E2B-it",
+  "epochs": 72,
+  "group_size": 5,
+  "train_samples": 180,
+  "eval_samples": 45,
   "pre_accuracy": 0.0,
-  "post_accuracy": 1.0,
-  "accuracy_gain": 1.0,
-  "mean_reward_pre": 0.7471,
-  "mean_reward_post": 0.9954,
-  "reward_gain": 0.2483,
-  "trained_at": "2026-12-14T06:17:23.711833+00:00",
+  "post_accuracy": 0.8889,
+  "accuracy_gain": 0.8889,
+  "mean_reward_pre": 0.8092,
+  "mean_reward_post": 0.9487,
+  "reward_gain": 0.1395,
+  "trained_at": "2026-12-14T06:45:53.837126+00:00",
   "history": [
     {
       "epoch": 1,
-      "eval_accuracy": 0.1944,
-      "mean_reward": 0.8633
+      "eval_accuracy": 0.0,
+      "mean_reward": 0.8092
     },
     {
-      "epoch": 16,
-      "eval_accuracy": 0.8056,
-      "mean_reward": 0.9948
+      "epoch": 18,
+      "eval_accuracy": 0.6667,
+      "mean_reward": 0.8824
     },
     {
-      "epoch": 32,
-      "eval_accuracy": 1.0,
-      "mean_reward": 0.9954
+      "epoch": 36,
+      "eval_accuracy": 0.8889,
+      "mean_reward": 0.9487
     },
     {
-      "epoch": 48,
-      "eval_accuracy": 1.0,
-      "mean_reward": 0.9954
+      "epoch": 54,
+      "eval_accuracy": 0.8889,
+      "mean_reward": 0.9487
     },
     {
-      "epoch": 64,
-      "eval_accuracy": 1.0,
-      "mean_reward": 0.9954
+      "epoch": 72,
+      "eval_accuracy": 0.8889,
+      "mean_reward": 0.9487
     }
   ]
 }

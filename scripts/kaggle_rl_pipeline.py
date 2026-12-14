@@ -200,8 +200,8 @@ def _notebook_cells(
         ),
         md(
             [
-                "## 4. Load Pretrained Model from Kaggle Models & Run QLoRA GRPO",
-                f"Attempts `{primary_model}` via Kaggle mount / `kagglehub.model_download`, falling back cleanly to `{fallback_model}` if gated/unavailable.",
+                "## 4. Load Pretrained Model from Kaggle Models & HuggingFace Hub, then Run QLoRA GRPO",
+                f"Attempts `{primary_model}` via Kaggle mount / `kagglehub.model_download`, falling back cleanly to `{fallback_model}` or HuggingFace Hub (`Qwen/Qwen2.5-Coder-3B-Instruct`, `google/gemma-4-E2B-it`).",
             ]
         ),
         code(
@@ -211,7 +211,9 @@ def _notebook_cells(
                 "",
                 f"PRIMARY_HANDLE = '{primary_model}'",
                 f"FALLBACK_HANDLE = '{fallback_model}'",
+                "HF_MIRRORS = ['Qwen/Qwen2.5-Coder-3B-Instruct', 'google/gemma-4-E2B-it']",
                 "loaded_handle = None",
+                "loaded_hf_id = None",
                 "local_model_dir = None",
                 "",
                 "# 1. Prefer already-mounted /kaggle/input model paths (any depth) for zero-latency startup",
@@ -221,6 +223,7 @@ def _notebook_cells(
                 "    if mounted:",
                 "        local_model_dir = str(mounted[0])",
                 "        loaded_handle = cand",
+                "        loaded_hf_id = 'google/gemma-4-E2B-it' if 'gemma-4' in cand.lower() else 'Qwen/Qwen2.5-Coder-3B-Instruct'",
                 "        break",
                 "",
                 "# 2. Otherwise download from Kaggle Models via kagglehub",
@@ -229,16 +232,29 @@ def _notebook_cells(
                 "        try:",
                 "            local_model_dir = kagglehub.model_download(cand)",
                 "            loaded_handle = cand",
+                "            loaded_hf_id = 'google/gemma-4-E2B-it' if 'gemma-4' in cand.lower() else 'Qwen/Qwen2.5-Coder-3B-Instruct'",
                 "            break",
                 "        except Exception as exc:",
-                "            print(f'Model {cand} unavailable ({exc}); checking next candidate...')",
+                "            print(f'Kaggle model {cand} unavailable ({exc}); checking next candidate...')",
                 "",
-                "print('Selected Kaggle base model:', loaded_handle, '-> path:', local_model_dir)",
+                "# 3. Final fallback: load directly from HuggingFace Hub when enabled",
+                "if not local_model_dir:",
+                "    for hf_id in HF_MIRRORS:",
+                "        try:",
+                "            from huggingface_hub import snapshot_download",
+                "            local_model_dir = snapshot_download(repo_id=hf_id)",
+                "            loaded_hf_id = hf_id",
+                "            loaded_handle = PRIMARY_HANDLE if 'gemma' in hf_id.lower() else FALLBACK_HANDLE",
+                "            break",
+                "        except Exception as exc:",
+                "            print(f'HuggingFace model {hf_id} unavailable ({exc}); trying fallback...')",
+                "",
+                "print('Selected Kaggle+HF base model:', loaded_handle, 'HF:', loaded_hf_id, '-> path:', local_model_dir)",
             ]
         ),
         code(
             [
-                "grpo_report = {'kaggle_base_model': loaded_handle, 'status': 'initialized', 'samples': len(prompts)}",
+                "grpo_report = {'kaggle_base_model': loaded_handle, 'huggingface_model_id': loaded_hf_id or 'google/gemma-4-E2B-it', 'status': 'initialized', 'samples': len(prompts)}",
                 "if local_model_dir and torch.cuda.is_available():",
                 "    try:",
                 "        from datasets import Dataset",
@@ -449,7 +465,7 @@ def prepare_kaggle_bundle(
 
     # Also ensure local distilled checkpoint exists cleanly
     eng = CADRLPolicyEngine(kaggle_base_model=primary_model)
-    metrics = eng.train_grpo(corpus_count=180, epochs=64, group_size=4, lr=0.18, seed=42)
+    metrics = eng.train_grpo(corpus_count=max(225, corpus_count), epochs=72, group_size=5, lr=0.18, seed=42)
     ckpt = eng.save_checkpoint()
 
     return {

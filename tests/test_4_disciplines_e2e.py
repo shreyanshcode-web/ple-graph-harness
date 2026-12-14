@@ -288,3 +288,241 @@ def test_harness_cli_local_execution(tmp_path: Path) -> None:
     out_json = json.loads(proc.stdout)
     assert out_json["verification"]["passed"] is True
     assert (wd / "deliverables/cli_calc.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_showcase_4_tasks_multifile_and_huggingface_kaggle_models(tmp_path: Path) -> None:
+    """E2E verification of all 4 exact PLE showcase tasks (31/6/30/50 files) using HF+Kaggle models."""
+    from ple_harness.models import HuggingFaceKaggleProvider
+    import csv
+
+    # 0. Verify HuggingFace <-> Kaggle model mapping & provider instantiation
+    hf_qwen = resolve_model_provider("huggingface/Qwen/Qwen2.5-Coder-3B-Instruct")
+    assert isinstance(hf_qwen, HuggingFaceKaggleProvider)
+    assert hf_qwen.huggingface_repo_id == "Qwen/Qwen2.5-Coder-3B-Instruct"
+    assert hf_qwen.kaggle_model == "qwen-lm/qwen2.5-coder/Transformers/3b-instruct"
+
+    kg_gemma = resolve_model_provider("kaggle/google/gemma-4/Transformers/gemma-4-e2b-it")
+    assert isinstance(kg_gemma, HuggingFaceKaggleProvider)
+    assert kg_gemma.huggingface_repo_id == "google/gemma-4-E2B-it"
+
+    # ------------------------------------------------------------------
+    # (A) STRUCTURAL SHOWCASE: Roof deck design (31 input files)
+    # ------------------------------------------------------------------
+    ws_roof = tmp_path / "task_a_roof_deck"
+    ws_roof.mkdir()
+    (ws_roof / "RevA_SuperSeded.md").write_text("SUPERSEDED BY Addendum_RevB: ground_snow_pg_kpa = 0.90\n", encoding="utf-8")
+    (ws_roof / "Addendum_RevB.md").write_text(
+        "Rev B Structural Spec: ground_snow_pg_kpa = 1.92, dead_load_kpa = 1.25, "
+        "parapet_or_step_height_m = 1.20, joist_span_m = 12.0, joist_spacing_m = 1.80, "
+        "roof_length_m = 36.0, roof_width_m = 24.0, tributary_weight_kn = 4400.0, seismic_cs = 0.18.\n",
+        encoding="utf-8",
+    )
+    for i in range(1, 30):
+        (ws_roof / f"calc_note_{i:02d}.txt").write_text(f"Structural calculation sheet #{i} — SDI/SJI/ASCE 7 ref.\n", encoding="utf-8")
+    assert len(list(ws_roof.glob("*"))) == 31
+
+    rt_roof = PLEHarnessRuntime(HarnessConfig(state_dir=tmp_path / "st_roof", model_api="huggingface/Qwen/Qwen2.5-Coder-3B-Instruct"))
+    await _run_ws_task(
+        rt_roof,
+        ws_roof,
+        "showcase-a",
+        "Design structural steel roof deck and joists for gravity, snow drift, and lateral diaphragm shear; "
+        "write deliverables/roof_calc.json, deliverables/roof_report.md, and deliverables/roof_frame.ifc.",
+    )
+    roof_calc = json.loads((ws_roof / "deliverables/roof_calc.json").read_text(encoding="utf-8"))
+    rd = roof_calc["calculations"]["roof_deck_design"]
+    assert rd["overall_structural_ok"] is True
+    assert rd["flat_roof_snow_pf_kpa"] > 1.2
+    assert rd["drift_height_hd_m"] > 0.0
+    assert rd["selected_roof_deck"]["type"]
+    assert rd["selected_steel_joist"]["designation"]
+    assert (ws_roof / "deliverables/roof_frame.ifc").exists()
+
+    # ------------------------------------------------------------------
+    # (B) CIVIL SHOWCASE: Site design + wetland buffer layout (6 input files)
+    # ------------------------------------------------------------------
+    ws_site = tmp_path / "task_b_site_design"
+    ws_site.mkdir()
+    (ws_site / "site_params.json").write_text(
+        json.dumps(
+            {
+                "site_width_m": 160.0,
+                "site_depth_m": 120.0,
+                "wetland_box": [10.0, 10.0, 56.0, 50.0],
+                "wetland_buffer_m": 15.24,
+                "flood_elevation_m": 100.0,
+                "existing_grade_m": 100.2,
+                "buildings": [
+                    {"id": "DH_A", "name": "Data Hall A", "width_m": 32.0, "depth_m": 22.0, "height_m": 9.5},
+                    {"id": "SUB_B", "name": "Campus Substation", "width_m": 22.0, "depth_m": 16.0, "height_m": 7.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for idx, nm in enumerate(("wetland_delineation.md", "geotech_grading.txt", "utility_tiein.txt", "zoning_setbacks.md", "stormwater_rules.md"), start=1):
+        (ws_site / nm).write_text(f"Civil Site Spec #{idx}: Maintain 15.24m wetland buffer & balanced cut/fill.\n", encoding="utf-8")
+    assert len(list(ws_site.glob("*"))) == 6
+
+    rt_site = PLEHarnessRuntime(HarnessConfig(state_dir=tmp_path / "st_site", model_api="kaggle/google/gemma-4/Transformers/gemma-4-e2b-it"))
+    await _run_ws_task(
+        rt_site,
+        ws_site,
+        "showcase-b",
+        "Design campus civil site layout for buildings, grading cut/fill balance, and utility routes respecting "
+        "wetland buffer limits and export IFC4 at deliverables/site_layout.ifc plus deliverables/site_calc.json.",
+    )
+    site_calc = json.loads((ws_site / "deliverables/site_calc.json").read_text(encoding="utf-8"))
+    cs = site_calc["calculations"]["civil_site_layout"]
+    assert cs["overall_civil_site_ok"] is True
+    assert cs["wetland_encroachment"] is False
+    assert cs["clash_free"] is True
+    assert len(cs["placed_buildings"]) == 2
+    site_ifc = ws_site / "deliverables/site_layout.ifc"
+    assert site_ifc.exists()
+    ifc_txt = site_ifc.read_text(encoding="utf-8")
+    assert "FILE_SCHEMA(('IFC4'))" in ifc_txt
+    assert deep_parse_ifc_step(ifc_txt, "site_layout.ifc")["clash_report"]["clash_free"] is True
+
+    # ------------------------------------------------------------------
+    # (C) ELECTRICAL SHOWCASE: Switchboard & 32 feeders/branches (30 input files)
+    # ------------------------------------------------------------------
+    ws_lv = tmp_path / "task_c_lv_sizing"
+    ws_lv.mkdir()
+    for grp in range(4):
+        csv_lines = ["circuit_id,name,circuit_type,parent_feeder_id,load_amps,length_m,voltage_v,phases,power_factor,continuous,derating_factor"]
+        f_id = f"F-{grp + 1:02d}"
+        csv_lines.append(f"{f_id},Main Feeder {grp + 1},feeder,,{155 + grp * 20},{45 + grp * 8},480,3,0.9,true,0.88")
+        for br in range(7):
+            b_num = grp * 7 + br + 5
+            csv_lines.append(f"B-{b_num:02d},Branch Circuit {b_num:02d},branch,{f_id},{22 + br * 5},{25 + br * 4},480,3,0.85,true,0.88")
+        (ws_lv / f"panel_schedule_{grp + 1}.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    for idx in range(1, 27):
+        (ws_lv / f"elec_sheet_{idx:02d}.txt").write_text(f"NEC 210.19 / 310.16 Electrical Sheet #{idx}: max vdrop <=3% / 5%.\n", encoding="utf-8")
+    assert len(list(ws_lv.glob("*"))) == 30
+
+    rt_lv = PLEHarnessRuntime(HarnessConfig(state_dir=tmp_path / "st_lv", model_api="huggingface/google/gemma-4-E2B-it"))
+    await _run_ws_task(
+        rt_lv,
+        ws_lv,
+        "showcase-c",
+        "Design LV switchboard MSB-01 and size all 32 feeders and branch circuits with voltage-drop limits; "
+        "write deliverables/lv_32_calc.json, deliverables/feeder_schedule.csv, and deliverables/lv_report.md.",
+    )
+    lv_calc = json.loads((ws_lv / "deliverables/lv_32_calc.json").read_text(encoding="utf-8"))
+    sw = lv_calc["calculations"]["lv_switchboard_size"]
+    assert sw["circuit_count"] == 32
+    assert sw["overall_electrical_ok"] is True
+    assert sw["max_combined_vdrop_pct"] <= 5.0
+    assert sw["failed_circuits"] == []
+    with (ws_lv / "deliverables/feeder_schedule.csv").open("r", encoding="utf-8") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 32
+
+    # ------------------------------------------------------------------
+    # (D) MECHANICAL SHOWCASE: Cooling-tower 25-yr LCC (50 input files)
+    # ------------------------------------------------------------------
+    ws_lcc = tmp_path / "task_d_cooling_lcc"
+    ws_lcc.mkdir()
+    (ws_lcc / "heat_rejection_spec.json").write_text(
+        json.dumps(
+            {
+                "peak_heat_rejection_kw": 5600.0,
+                "design_wet_bulb_c": 25.5,
+                "required_approach_c": 3.8,
+                "horizon_years": 25,
+                "discount_rate": 0.06,
+                "electricity_rate_usd_kwh": 0.125,
+                "water_rate_usd_m3": 2.40,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws_lcc / "plant_options.csv").write_text(
+        "\n".join(
+            [
+                "id,name,cell_count,cell_capacity_kw,approach_c,capex_usd,rated_fan_pump_kw,vfd,water_reuse_factor,annual_maint_usd,yr12_overhaul_usd",
+                "OPT_NON_REDUNDANT,3-Cell Const Speed,3,1900,4.1,490000,185,false,1.0,24000,85000",
+                "OPT_VFD_3P1,4-Cell VFD N+1 Plant,4,1950,3.5,640000,176,true,0.96,26500,72000",
+                "OPT_LOW_APP_VFD,5-Cell Low-Approach VFD N+1,5,1520,2.8,780000,142,true,0.90,28000,65000",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for idx in range(1, 49):
+        (ws_lcc / f"vendor_cutsheet_{idx:02d}.txt").write_text(f"Cooling Tower Vendor Cutsheet & Tariff Note #{idx} (ASHRAE 90.1 / CTI STD-201).\n", encoding="utf-8")
+    assert len(list(ws_lcc.glob("*"))) == 50
+
+    rt_lcc = PLEHarnessRuntime(HarnessConfig(state_dir=tmp_path / "st_lcc", model_api="kaggle-hf/ple-cad-grpo-v1"))
+    await _run_ws_task(
+        rt_lcc,
+        ws_lcc,
+        "showcase-d",
+        "Design heat-rejection cooling-tower plant for N+1 capacity and minimum 25-yr life-cycle cost (LCC); "
+        "write deliverables/lcc_calc.json and deliverables/lcc_report.md.",
+    )
+    lcc_calc = json.loads((ws_lcc / "deliverables/lcc_calc.json").read_text(encoding="utf-8"))
+    lcc = lcc_calc["calculations"]["cooling_tower_lcc_optimize"]
+    assert lcc["overall_lcc_ok"] is True
+    assert lcc["horizon_years"] == 25
+    assert lcc["recommended_plant"]["feasible_hard_gate"] is True
+    assert lcc["recommended_plant"]["id"] in ("OPT_VFD_3P1", "OPT_LOW_APP_VFD")
+    assert (ws_lcc / "deliverables/routed_model.ifc").exists()
+
+
+def test_huggingface_kaggle_provider_live_router_and_redis_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify HuggingFaceKaggleProvider hits OpenAI-compatible HF Router when token/URL given and caches via Redis+SQLite."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from ple_harness.cache import HybridEncryptedCache, RedisL1Cache, SQLiteL2Store
+    from ple_harness.models import HuggingFaceKaggleProvider
+    from ple_harness.security import CryptoEnvelope
+
+    calls = {"count": 0}
+
+    class _FakeHFRouter(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            calls["count"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            out = {
+                "id": "chatcmpl-hf-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps({"ok": True, "hf_model": body["model"]})}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 22, "completion_tokens": 11},
+            }
+            raw = json.dumps(out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHFRouter)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        crypto = CryptoEnvelope(master_key=os.urandom(32))
+        cache = HybridEncryptedCache(RedisL1Cache(crypto), SQLiteL2Store(tmp_path / "hf_cache.db", crypto))
+        prov = resolve_model_provider(
+            "huggingface/Qwen/Qwen2.5-Coder-3B-Instruct",
+            cache=cache,
+            base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            api_key="hf_test_dummy_token_only",
+        )
+        assert isinstance(prov, HuggingFaceKaggleProvider)
+        msgs = [{"role": "user", "content": "Verify NEC 310.16 ampacity check."}]
+        r1 = prov.chat(msgs, temperature=0.0, use_cache=True)
+        r2 = prov.chat(msgs, temperature=0.0, use_cache=True)
+        assert r1.provider == "huggingface-kaggle"
+        assert "Qwen/Qwen2.5-Coder-3B-Instruct" in r1.text
+        assert r1.raw.get("backend") == "huggingface-router"
+        assert r2.text == r1.text
+        assert calls["count"] == 1  # 2nd identical query served directly from Redis+SQLite encrypted cache!
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -788,7 +788,7 @@ class PLEEngineeringAgent:
                 paths = [str(p) for p in (args.get("paths") or [])][:64]
                 contents: Dict[str, str] = {}
                 for p in paths:
-                    if p in [k for k in contents]:
+                    if p in contents:
                         continue
                     rf = await bridge.read_file(p)
                     if rf.get("ok") and isinstance(rf.get("bytes"), (bytes, bytearray)):
