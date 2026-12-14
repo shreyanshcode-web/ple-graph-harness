@@ -1,6 +1,6 @@
 {
   "weights_file": "ple_cad_rl_policy.npz",
-  "sha256": "f981f279c255b1d917551dd3dc991c79354fa862fda089e663c7a52573eec41c",
+  "sha256": "443b1c0f0645a2d4ee59d7f30b81e75c6603a31c1fc82bf507192f01d38c8512",
   "actions": [
     "reroute_below_soffit",
     "elevate_on_flood_plinth",
@@ -26,7 +26,7 @@
   "mean_reward_pre": 0.7471,
   "mean_reward_post": 0.9954,
   "reward_gain": 0.2483,
-  "trained_at": "2026-12-13T13:50:48.381622+00:00",
+  "trained_at": "2026-12-14T06:17:23.711833+00:00",
   "history": [
     {
       "epoch": 1,
@@ -36,12 +36,12 @@
     {
       "epoch": 16,
       "eval_accuracy": 0.8056,
-      "mean_reward": 0.9953
+      "mean_reward": 0.9948
     },
     {
       "epoch": 32,
-      "eval_accuracy": 0.8056,
-      "mean_reward": 0.9953
+      "eval_accuracy": 1.0,
+      "mean_reward": 0.9954
     },
     {
       "epoch": 48,
@@ -50,8 +50,8 @@
     },
     {
       "epoch": 64,
-      "eval_accuracy": 0.8056,
-      "mean_reward": 0.9953
+      "eval_accuracy": 1.0,
+      "mean_reward": 0.9954
     }
   ]
 }
