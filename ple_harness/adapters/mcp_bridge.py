@@ -17,9 +17,13 @@ from ..engineering.physics_sim import simulate_physics_steps
 from ..engineering.sculta_engine import SCULTA_DISCIPLINE_TEMPLATES, ScultaSandboxRunner
 from ..engineering.solvers import (
     check_cooling_tower_npv,
+    check_diaphragm_and_shear_wall,
     check_footing_bearing_and_settlement,
+    check_lv_cable_sizing_and_vdrop,
+    check_spillway_hydraulics,
     convert_unit,
     detect_3d_clashes,
+    optimize_footing_dimensions,
 )
 from ..memory.graph_tools import GraphMemoryTools
 from ..memory.updater import GraphMemoryUpdater
@@ -73,6 +77,10 @@ class PLEMemoryMCPServer:
             "sculta_templates": self._tool_sculta_templates,
             "unit_convert": self._tool_unit_convert,
             "footing_check": self._tool_footing_check,
+            "footing_optimize": self._tool_footing_optimize,
+            "diaphragm_shear_check": self._tool_diaphragm_check,
+            "spillway_check": self._tool_spillway_check,
+            "lv_cable_sizing_check": self._tool_lv_cable_check,
             "cooling_tower_npv": self._tool_cooling_npv,
             "audit_verify_chain": self._tool_audit_verify,
         }
@@ -313,6 +321,62 @@ class PLEMemoryMCPServer:
                     "required": ["elements"],
                 },
             },
+            {
+                "name": "diaphragm_shear_check",
+                "description": "Verify structural seismic/wind diaphragm shear, chord tension, shear-wall DCR, and steel beam flexure.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "length_m": {"type": "number"},
+                        "width_m": {"type": "number"},
+                        "tributary_weight_kn": {"type": "number"},
+                        "seismic_cs": {"type": "number", "default": 0.18},
+                        "wind_pressure_kpa": {"type": "number", "default": 1.2},
+                    },
+                    "required": ["length_m", "width_m", "tributary_weight_kn"],
+                },
+            },
+            {
+                "name": "footing_optimize",
+                "description": "Optimize civil spread footing width for allowable bearing pressure and clay settlement limits.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "column_load_kn": {"type": "number"},
+                        "allowable_bearing_kpa": {"type": "number"},
+                        "max_settlement_mm": {"type": "number", "default": 25.0},
+                    },
+                    "required": ["column_load_kn", "allowable_bearing_kpa"],
+                },
+            },
+            {
+                "name": "spillway_check",
+                "description": "Verify open-channel spillway capacity and freeboard via Manning equation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "bottom_width_m": {"type": "number"},
+                        "flow_depth_m": {"type": "number"},
+                        "channel_depth_m": {"type": "number"},
+                        "bed_slope": {"type": "number"},
+                        "design_flow_m3_s": {"type": "number"},
+                    },
+                    "required": ["bottom_width_m", "flow_depth_m", "channel_depth_m", "bed_slope", "design_flow_m3_s"],
+                },
+            },
+            {
+                "name": "lv_cable_sizing_check",
+                "description": "Size NEC 210.19/310.16 copper feeder cables with continuous ampacity and 3-phase voltage-drop limits.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "load_amps": {"type": "number"},
+                        "length_m": {"type": "number"},
+                        "voltage_v": {"type": "number", "default": 480.0},
+                    },
+                    "required": ["load_amps", "length_m"],
+                },
+            },
         ]
 
     def handle_rpc(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -530,6 +594,18 @@ class PLEMemoryMCPServer:
             e0=float(args.get("e0", 1.0)),
             sigma0_kpa=float(args.get("sigma0_kpa", 100.0)),
         )
+
+    def _tool_footing_optimize(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return optimize_footing_dimensions(**{k: float(v) for k, v in args.items()})
+
+    def _tool_diaphragm_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return check_diaphragm_and_shear_wall(**{k: float(v) for k, v in args.items()})
+
+    def _tool_spillway_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return check_spillway_hydraulics(**{k: float(v) for k, v in args.items()})
+
+    def _tool_lv_cable_check(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return check_lv_cable_sizing_and_vdrop(**args)
 
     def _tool_cooling_npv(self, args: Dict[str, Any]) -> Dict[str, Any]:
         return check_cooling_tower_npv(

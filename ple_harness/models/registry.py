@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from ..config import SPONSORED_MODEL_FAMILIES
 from .base import ModelProvider
+from .harness_model import PLEAutonomousHarnessModel
 from .providers import (
     AnthropicProvider,
     GeminiProvider,
@@ -42,6 +43,8 @@ def resolve_model_provider(
     lower = spec.lower()
     if lower.startswith("mock/"):
         return MockEchoProvider(spec, cache=cache)
+    if lower.startswith("ple-harness/"):
+        return PLEAutonomousHarnessModel(spec, cache=cache)
 
     if spec in SPONSORED_MODEL_FAMILIES:
         family = SPONSORED_MODEL_FAMILIES[spec]

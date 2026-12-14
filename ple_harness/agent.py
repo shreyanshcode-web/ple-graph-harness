@@ -25,9 +25,14 @@ from .engineering.physics_sim import simulate_physics_steps
 from .engineering.sculta_engine import ScultaSandboxRunner
 from .engineering.solvers import (
     check_cooling_tower_npv,
+    check_diaphragm_and_shear_wall,
     check_footing_bearing_and_settlement,
+    check_lv_cable_sizing_and_vdrop,
+    check_spillway_hydraulics,
     convert_unit,
     detect_3d_clashes,
+    export_elements_to_ifc4,
+    optimize_footing_dimensions,
 )
 from .engineering.verifier import EngineeringVerifier
 from .memory.graph_engine import LocalTemporalGraph
@@ -186,7 +191,10 @@ class PLEEngineeringAgent:
         "Respond strictly with ONE JSON object:\n"
         '{"thought": "...", "action": "<tool_name>", "args": {...}}\n'
         "Available actions: exec, read_file, write_file, graph_insight_forge, graph_panorama_search, "
-        "graph_quick_search, vector_search, vector_upsert, cad_deep_inspect, rl_policy_optimize, clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
+        "graph_quick_search, vector_search, vector_upsert, cad_deep_inspect, rl_policy_optimize, "
+        "diaphragm_shear_check, footing_optimize, spillway_check, lv_cable_sizing_check, export_ifc4, "
+        "clash_detect_3d, physics_simulate_3d, sculta_eval_3d, cad_build_and_simulate, unit_convert, "
+        "footing_check, cooling_tower_npv, mcp_call_tool, mcp_search_tools, mcp_http, finish.\n"
         'For `finish`, provide args={"summary": "complete engineering deliverable summary"}.'
     )
 
@@ -448,12 +456,26 @@ class PLEEngineeringAgent:
         bridge: TaskBridge,
         bim_elements: List[Dict[str, Any]],
     ) -> str:
-        res = await bridge.exec_cmd(
-            "find . -maxdepth 3 -not -path '*/.*' 2>/dev/null || ls -la",
-            timeout_sec=20,
-        )
-        listing = (res.get("output") or "").strip()
-        lines = [ln.strip() for ln in listing.splitlines() if ln.strip()][:40]
+        if isinstance(bridge, LocalWorkspaceBridge):
+            wd_path = Path(workdir).resolve()
+            lines = sorted(
+                p.relative_to(wd_path).as_posix()
+                for p in wd_path.rglob("*")
+                if p.is_file() and not any(part.startswith(".") for part in p.relative_to(wd_path).parts)
+            )[:40]
+            listing = "\n".join(lines)
+        else:
+            py_cmd = (
+                "import pathlib; "
+                "print('\\n'.join(sorted(p.as_posix() for p in pathlib.Path('.').rglob('*') "
+                "if p.is_file() and not any(x.startswith('.') for x in p.parts))[:40]))"
+            )
+            res = await bridge.exec_cmd(
+                f'python3 -c "{py_cmd}" || python -c "{py_cmd}" || find . -maxdepth 3 -not -path "*/.*" -type f',
+                timeout_sec=20,
+            )
+            listing = (res.get("output") or "").strip()
+            lines = [ln.strip() for ln in listing.splitlines() if ln.strip()][:40]
 
         # Read up to 16 CAD/BIM/spec/table files immediately into Graph Memory & Vector DB
         supported_exts = (
@@ -860,8 +882,27 @@ class PLEEngineeringAgent:
                 return convert_unit(float(args["value"]), str(args["from_unit"]), str(args["to_unit"]))
             if action == "footing_check":
                 return check_footing_bearing_and_settlement(**args)
+            if action == "footing_optimize":
+                return optimize_footing_dimensions(**args)
+            if action == "diaphragm_shear_check":
+                return check_diaphragm_and_shear_wall(**args)
+            if action == "spillway_check":
+                return check_spillway_hydraulics(**args)
+            if action == "lv_cable_sizing_check":
+                return check_lv_cable_sizing_and_vdrop(**args)
             if action == "cooling_tower_npv":
                 return check_cooling_tower_npv(**args)
+            if action == "export_ifc4":
+                els = args.get("elements") or bim_elements
+                ifc_text = export_elements_to_ifc4(
+                    els,
+                    project_name=str(args.get("project_name") or f"PLE_{self.session_id}"),
+                )
+                out_path = str(args.get("path") or "deliverables/routed_model.ifc")
+                wres = await bridge.write_file(out_path, ifc_text)
+                if wres.get("ok"):
+                    deliverable_texts[out_path] = ifc_text
+                return {"ok": bool(wres.get("ok")), "path": out_path, "elements_exported": len(els), "bytes": len(ifc_text)}
             if action == "mcp_search_tools":
                 query = str(args.get("query") or "").lower().strip()
                 target_url = str(args.get("url") or "")

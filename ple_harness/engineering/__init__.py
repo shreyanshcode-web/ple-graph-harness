@@ -22,9 +22,14 @@ from .sculta_engine import (
 from .solvers import (
     BIMBoxElement,
     check_cooling_tower_npv,
+    check_diaphragm_and_shear_wall,
     check_footing_bearing_and_settlement,
+    check_lv_cable_sizing_and_vdrop,
+    check_spillway_hydraulics,
     convert_unit,
     detect_3d_clashes,
+    export_elements_to_ifc4,
+    optimize_footing_dimensions,
 )
 from .verifier import AuditIssue, EngineeringVerifier, VerificationReport
 
@@ -41,7 +46,10 @@ __all__ = [
     "ScultaSandboxRunner",
     "VerificationReport",
     "check_cooling_tower_npv",
+    "check_diaphragm_and_shear_wall",
     "check_footing_bearing_and_settlement",
+    "check_lv_cable_sizing_and_vdrop",
+    "check_spillway_hydraulics",
     "convert_unit",
     "deep_parse_dxf",
     "deep_parse_glb",
@@ -51,7 +59,9 @@ __all__ = [
     "deep_parse_stl",
     "detect_3d_clashes",
     "encode_cad_context_for_model",
+    "export_elements_to_ifc4",
     "extract_cad_state_features",
+    "optimize_footing_dimensions",
     "parse_dxf_ascii",
     "parse_engineering_file",
     "parse_ifc_step",

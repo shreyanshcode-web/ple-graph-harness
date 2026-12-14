@@ -1,6 +1,7 @@
 """Universal model providers package."""
 
 from .base import ModelProvider, ModelResponse, ModelUsage, clean_model_text, extract_json_object
+from .harness_model import PLEAutonomousHarnessModel
 from .providers import (
     AnthropicProvider,
     GeminiProvider,
@@ -17,6 +18,7 @@ __all__ = [
     "ModelResponse",
     "ModelUsage",
     "OpenAICompatibleProvider",
+    "PLEAutonomousHarnessModel",
     "clean_model_text",
     "extract_json_object",
     "resolve_model_provider",
