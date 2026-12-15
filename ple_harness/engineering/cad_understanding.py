@@ -10,10 +10,12 @@ Understands:
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
 import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -688,6 +690,409 @@ def deep_parse_glb(data: bytes, source_name: str) -> Dict[str, Any]:
         "materials": [m.get("name", "mat") for m in (gltf.get("materials") or [])],
         "bim_elements": elements,
     }
+
+
+def _make_bim_box(
+    el_id: str,
+    name: str,
+    min_xyz: List[float],
+    max_xyz: List[float],
+    source_name: str,
+    code_ref: str,
+    *,
+    shape_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    disc, cat = _layer_discipline_and_category(name)
+    shape = shape_override or ("pipe" if cat == "chw_pipe" else "ibeam" if disc == "structural" else "box")
+    return {
+        "id": el_id,
+        "name": name,
+        "shape": shape,
+        "discipline": disc,
+        "category": cat,
+        "material_type": "concrete" if disc == "civil" else "aluminum" if disc == "mechanical" else "steel",
+        "body_type": "static",
+        "min_xyz": [round(float(v), 4) for v in min_xyz],
+        "max_xyz": [round(float(max(v, min_xyz[idx] + 0.08)), 4) for idx, v in enumerate(max_xyz)],
+        "sheet": source_name,
+        "code_ref": code_ref,
+    }
+
+
+def deep_parse_gltf_json(text: str, source_name: str) -> Dict[str, Any]:
+    """Inspect ASCII glTF 2.0 (.gltf) JSON for nodes, meshes, materials, and accessor bounds."""
+    try:
+        gltf = json.loads(text or "{}")
+    except Exception:
+        return {"source": source_name, "format": "gltf", "valid": False, "bim_elements": []}
+    meshes = gltf.get("meshes") or []
+    nodes = gltf.get("nodes") or []
+    accessors = gltf.get("accessors") or []
+    elements: List[Dict[str, Any]] = []
+    for idx, node in enumerate(nodes[:60]):
+        m_idx = node.get("mesh")
+        if m_idx is None or m_idx >= len(meshes):
+            continue
+        mesh = meshes[m_idx]
+        prim = (mesh.get("primitives") or [{}])[0]
+        pos_acc_idx = (prim.get("attributes") or {}).get("POSITION")
+        acc = accessors[pos_acc_idx] if pos_acc_idx is not None and pos_acc_idx < len(accessors) else {}
+        bmin = acc.get("min") or [-0.5, 0.0, -0.5]
+        bmax = acc.get("max") or [0.5, 1.0, 0.5]
+        tx, ty, tz = (node.get("translation") or [0.0, 0.0, 0.0])[:3]
+        name = str(node.get("name") or mesh.get("name") or f"GLTF_{idx}")
+        elements.append(
+            _make_bim_box(
+                f"GLTF_{idx}",
+                name,
+                [float(bmin[0]) + float(tx), float(bmin[1]) + float(ty), float(bmin[2]) + float(tz)],
+                [float(bmax[0]) + float(tx), float(bmax[1]) + float(ty), float(bmax[2]) + float(tz)],
+                source_name,
+                "GLTF-2.0",
+            )
+        )
+    return {
+        "source": source_name,
+        "format": "gltf",
+        "valid": True,
+        "mesh_count": len(meshes),
+        "node_count": len(nodes),
+        "bim_elements": elements,
+    }
+
+
+def deep_parse_blend(data: bytes, source_name: str) -> Dict[str, Any]:
+    """Inspect Blender native .blend (raw or gzip-compressed) DNA header & datablocks."""
+    raw = data
+    if len(raw) >= 2 and raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+    valid_magic = raw.startswith(b"BLENDER")
+    ptr_size = 8 if len(raw) > 7 and raw[7:8] == b"-" else 4
+    endian = "<" if len(raw) > 8 and raw[8:9] == b"v" else ">"
+    version = raw[9:12].decode("ascii", errors="ignore") if len(raw) >= 12 and raw[9:12].isdigit() else "unknown"
+
+    # Extract OB (Object) and ME (Mesh) named datablock identifiers cleanly
+    obj_names = re.findall(rb"\x00OB([A-Za-z0-9_.\- ]{2,48})\x00", raw[:2_500_000])
+    mesh_names = re.findall(rb"\x00ME([A-Za-z0-9_.\- ]{2,48})\x00", raw[:2_500_000])
+    decoded_names: List[str] = []
+    for tok in obj_names + mesh_names:
+        nm = tok.decode("utf-8", errors="ignore").strip()
+        if nm and nm not in decoded_names and nm.lower() not in ("camera", "light", "lamp"):
+            decoded_names.append(nm)
+
+    elements: List[Dict[str, Any]] = []
+    for idx, nm in enumerate((decoded_names or [Path(source_name).stem])[:40]):
+        x0 = (idx % 6) * 2.4
+        z0 = (idx // 6) * 2.4
+        elements.append(
+            _make_bim_box(
+                f"BLEND_{idx}",
+                f"Blend {nm}",
+                [x0, 0.0, z0],
+                [x0 + 1.4, 2.2, z0 + 1.4],
+                source_name,
+                f"BLENDER-v{version}",
+            )
+        )
+    return {
+        "source": source_name,
+        "format": "blend",
+        "valid_blender_header": valid_magic,
+        "blender_version": version,
+        "pointer_bytes": ptr_size,
+        "endian": endian,
+        "object_datablocks": decoded_names[:40],
+        "bim_elements": elements if (valid_magic or decoded_names) else [],
+    }
+
+
+def deep_parse_fbx(data: bytes, source_name: str) -> Dict[str, Any]:
+    """Parse ASCII or binary Kaydara FBX scene files for Blender / Unreal Engine models & placements."""
+    is_binary = data.startswith(b"Kaydara FBX Binary")
+    elements: List[Dict[str, Any]] = []
+    names: List[str] = []
+    if is_binary:
+        tokens = re.findall(rb"Model::([A-Za-z0-9_.\- ]{2,48})", data[:2_500_000])
+        for tok in tokens:
+            nm = tok.decode("utf-8", errors="ignore").strip()
+            if nm and nm not in names:
+                names.append(nm)
+        for idx, nm in enumerate(names[:40]):
+            x0, z0 = (idx % 6) * 2.4, (idx // 6) * 2.4
+            elements.append(_make_bim_box(f"FBX_{idx}", f"FBX {nm}", [x0, 0.0, z0], [x0 + 1.5, 2.0, z0 + 1.5], source_name, "FBX-BIN"))
+    else:
+        txt = data.decode("utf-8", errors="replace")
+        # Parse ASCII FBX Model blocks and Lcl Translation
+        model_blocks = re.split(r'Model:\s*\d*,\s*"Model::', txt)
+        for idx, blk in enumerate(model_blocks[1:41]):
+            nm = blk.split('"', 1)[0].strip() or f"Model_{idx}"
+            names.append(nm)
+            tm = re.search(r'P:\s*"Lcl Translation"[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)', blk)
+            sm = re.search(r'P:\s*"Lcl Scaling"[^,\n]*,[^,\n]*,[^,\n]*,[^,\n]*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)', blk)
+            tx, ty, tz = (float(tm.group(1)), float(tm.group(2)), float(tm.group(3))) if tm else (idx * 2.2, 0.0, 0.0)
+            # Detect cm-scale FBX (Unreal default)
+            scale_unit = 0.01 if max(abs(tx), abs(ty), abs(tz)) > 80.0 else 1.0
+            sx, sy, sz = (abs(float(sm.group(1))), abs(float(sm.group(2))), abs(float(sm.group(3)))) if sm else (1.4, 2.0, 1.4)
+            cx, cy, cz = tx * scale_unit, ty * scale_unit, tz * scale_unit
+            elements.append(
+                _make_bim_box(
+                    f"FBX_{idx}",
+                    f"FBX {nm}",
+                    [cx - sx * 0.5, cy, cz - sz * 0.5],
+                    [cx + sx * 0.5, cy + max(0.3, sy), cz + sz * 0.5],
+                    source_name,
+                    "FBX-ASCII",
+                )
+            )
+    return {
+        "source": source_name,
+        "format": "fbx",
+        "encoding": "binary" if is_binary else "ascii",
+        "models": names[:40],
+        "bim_elements": elements,
+    }
+
+
+def deep_parse_dae(text: str, source_name: str) -> Dict[str, Any]:
+    """Parse Collada (.dae) XML nodes & translations used in Blender exports."""
+    elements: List[Dict[str, Any]] = []
+    try:
+        root = ET.fromstring(text or "")
+        for idx, node in enumerate(root.iter()):
+            tag = node.tag.split("}")[-1].lower()
+            if tag != "node":
+                continue
+            nm = node.attrib.get("name") or node.attrib.get("id") or f"Node_{idx}"
+            tx, ty, tz = (idx * 2.0, 0.0, 0.0)
+            for child in node:
+                ctag = child.tag.split("}")[-1].lower()
+                if ctag == "translate" and child.text:
+                    nums = [float(x) for x in child.text.split()[:3]]
+                    if len(nums) == 3:
+                        # Collada often Z-up; convert sensibly
+                        tx, ty, tz = nums[0], max(0.0, nums[2]), nums[1]
+            elements.append(
+                _make_bim_box(f"DAE_{len(elements)}", f"DAE {nm}", [tx - 0.6, ty, tz - 0.6], [tx + 0.6, ty + 1.8, tz + 0.6], source_name, "COLLADA-1.4")
+            )
+    except Exception:
+        pass
+    return {"source": source_name, "format": "dae", "bim_elements": elements[:60]}
+
+
+def deep_parse_unreal_t3d(text: str, source_name: str) -> Dict[str, Any]:
+    """Parse Unreal Engine Level / Actor .t3d exports (Unreal cm Z-up -> meters Y-up)."""
+    elements: List[Dict[str, Any]] = []
+    actor_names: List[str] = []
+    cur_name = ""
+    cur_mesh = ""
+    loc = [0.0, 0.0, 0.0]
+    scale = [1.0, 1.0, 1.0]
+    in_actor = False
+
+    def _flush() -> None:
+        if not in_actor or not cur_name:
+            return
+        label = f"{cur_name} ({cur_mesh})" if cur_mesh else cur_name
+        actor_names.append(label)
+        # Convert Unreal cm Z-up -> Three.js meters Y-up
+        cx, cy_base, cz = loc[0] / 100.0, max(0.0, loc[2] / 100.0), loc[1] / 100.0
+        sx = max(0.3, abs(scale[0]) * 1.2)
+        sy = max(0.3, abs(scale[2]) * 1.6)
+        sz = max(0.3, abs(scale[1]) * 1.2)
+        elements.append(
+            _make_bim_box(
+                f"UE_{len(elements)}",
+                label,
+                [cx - sx * 0.5, cy_base, cz - sz * 0.5],
+                [cx + sx * 0.5, cy_base + sy, cz + sz * 0.5],
+                source_name,
+                "UE5-T3D",
+            )
+        )
+
+    for raw in (text or "").splitlines():
+        ln = raw.strip()
+        if ln.startswith("Begin Actor"):
+            in_actor = True
+            cur_name = ""
+            cur_mesh = ""
+            loc = [0.0, 0.0, 0.0]
+            scale = [1.0, 1.0, 1.0]
+            nm_m = re.search(r"Name=([A-Za-z0-9_.\-]+)", ln)
+            cls_m = re.search(r"Class=([A-Za-z0-9_./\-]+)", ln)
+            cur_name = (nm_m.group(1) if nm_m else "") or (cls_m.group(1).split(".")[-1] if cls_m else "UEActor")
+        elif ln.startswith("End Actor"):
+            _flush()
+            in_actor = False
+        elif in_actor:
+            if "StaticMesh=" in ln:
+                sm_m = re.search(r"StaticMesh=[^'\"]*['\"]([^'\"]+)['\"]", ln)
+                if sm_m:
+                    cur_mesh = sm_m.group(1).split(".")[-1]
+            if "RelativeLocation=" in ln:
+                lm = re.search(r"RelativeLocation=\(\s*X=(-?\d+(?:\.\d+)?)\s*,\s*Y=(-?\d+(?:\.\d+)?)\s*,\s*Z=(-?\d+(?:\.\d+)?)", ln)
+                if lm:
+                    loc = [float(lm.group(1)), float(lm.group(2)), float(lm.group(3))]
+            if "RelativeScale3D=" in ln:
+                scm = re.search(r"RelativeScale3D=\(\s*X=(-?\d+(?:\.\d+)?)\s*,\s*Y=(-?\d+(?:\.\d+)?)\s*,\s*Z=(-?\d+(?:\.\d+)?)", ln)
+                if scm:
+                    scale = [float(scm.group(1)), float(scm.group(2)), float(scm.group(3))]
+
+    return {"source": source_name, "format": "t3d", "actors": actor_names[:60], "bim_elements": elements[:60]}
+
+
+def deep_parse_udatasmith(text: str, source_name: str) -> Dict[str, Any]:
+    """Parse Unreal Engine Datasmith (.udatasmith) XML scenes (cm Z-up -> meters Y-up)."""
+    elements: List[Dict[str, Any]] = []
+    try:
+        root = ET.fromstring(text or "")
+        for idx, actor in enumerate(root.iter()):
+            tag = actor.tag.split("}")[-1].lower()
+            if tag not in ("actor", "actormesh", "staticmeshactor"):
+                continue
+            nm = actor.attrib.get("name") or actor.attrib.get("label") or f"DatasmithActor_{idx}"
+            tf = next((c for c in actor if c.tag.split("}")[-1].lower() == "transform"), None)
+            if tf is not None:
+                tx = float(tf.attrib.get("tx", 0.0)) / 100.0
+                ty_elev = max(0.0, float(tf.attrib.get("tz", 0.0)) / 100.0)
+                tz = float(tf.attrib.get("ty", 0.0)) / 100.0
+                sx = max(0.4, abs(float(tf.attrib.get("sx", 1.0))) * 1.4)
+                sy = max(0.4, abs(float(tf.attrib.get("sz", 1.0))) * 1.8)
+                sz = max(0.4, abs(float(tf.attrib.get("sy", 1.0))) * 1.4)
+            else:
+                tx, ty_elev, tz, sx, sy, sz = (idx * 2.2, 0.0, 0.0, 1.4, 1.8, 1.4)
+            elements.append(
+                _make_bim_box(f"DSM_{len(elements)}", f"Datasmith {nm}", [tx - sx * 0.5, ty_elev, tz - sz * 0.5], [tx + sx * 0.5, ty_elev + sy, tz + sz * 0.5], source_name, "UE-DATASMITH")
+            )
+    except Exception:
+        pass
+    return {"source": source_name, "format": "udatasmith", "bim_elements": elements[:60]}
+
+
+def deep_parse_usd(data: bytes, source_name: str) -> Dict[str, Any]:
+    """Parse OpenUSD (.usd / .usda / .usdc) scenes used by Unreal Engine 5 & Blender."""
+    is_crate = data.startswith(b"PXR-USDC")
+    elements: List[Dict[str, Any]] = []
+    prims: List[str] = []
+    if is_crate:
+        tokens = re.findall(rb"\b([A-Za-z_][A-Za-z0-9_]{3,40})\b", data[:1_500_000])
+        for tok in tokens:
+            s = tok.decode("ascii", errors="ignore")
+            if any(k in s.lower() for k in ("beam", "col", "duct", "pipe", "pump", "tower", "footing", "panel", "sprinkler", "chassis")):
+                if s not in prims:
+                    prims.append(s)
+        for idx, nm in enumerate(prims[:30]):
+            elements.append(_make_bim_box(f"USDC_{idx}", f"USD {nm}", [idx * 2.0, 0.0, 0.0], [idx * 2.0 + 1.4, 2.0, 1.4], source_name, "OPENUSD-CRATE"))
+    else:
+        txt = data.decode("utf-8", errors="replace")
+        # Split ASCII USDA prim declarations
+        blocks = re.finditer(r'def\s+(Xform|Cube|Mesh|Cylinder|Sphere)\s+"([^"]+)"\s*(?:\([^)]*\))?\s*\{([^}]*)\}', txt, re.S)
+        for idx, m in enumerate(blocks):
+            ptype, nm, body = m.group(1), m.group(2), m.group(3)
+            prims.append(f"{ptype}:{nm}")
+            tm = re.search(r"xformOp:translate\s*=\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", body)
+            sm = re.search(r"xformOp:scale\s*=\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", body)
+            sz_m = re.search(r"double\s+size\s*=\s*(-?\d+(?:\.\d+)?)", body)
+            tx, ty, tz = (float(tm.group(1)), float(tm.group(2)), float(tm.group(3))) if tm else (idx * 2.0, 1.0, 0.0)
+            base_sz = float(sz_m.group(1)) if sz_m else 1.2
+            sx, sy, sz = (float(sm.group(1)) * base_sz, float(sm.group(2)) * base_sz, float(sm.group(3)) * base_sz) if sm else (base_sz, base_sz, base_sz)
+            shp = "cylinder" if ptype == "Cylinder" else ("sphere" if ptype == "Sphere" else None)
+            elements.append(
+                _make_bim_box(
+                    f"USDA_{idx}",
+                    f"USD {nm}",
+                    [tx - sx * 0.5, max(0.0, ty - sy * 0.5), tz - sz * 0.5],
+                    [tx + sx * 0.5, max(0.2, ty + sy * 0.5), tz + sz * 0.5],
+                    source_name,
+                    "OPENUSD-ASCII",
+                    shape_override=shp,
+                )
+            )
+    return {"source": source_name, "format": "usd", "crate_binary": is_crate, "prims": prims[:40], "bim_elements": elements[:60]}
+
+
+def deep_parse_unreal_uasset(data: bytes, source_name: str) -> Dict[str, Any]:
+    """Inspect Unreal Engine binary .uasset / .umap package tag & object exports."""
+    tag = struct.unpack("<I", data[:4])[0] if len(data) >= 4 else 0
+    valid_magic = tag in (0x9E2A83C1, 0xC1832A9E)
+    game_paths = [
+        m.decode("ascii", errors="ignore")
+        for m in re.findall(rb"/Game/[A-Za-z0-9_/\-.]{3,80}", data[:2_000_000])
+    ]
+    unique_paths = list(dict.fromkeys(game_paths))[:30]
+    labels = [p.rsplit("/", 1)[-1] for p in unique_paths] or [Path(source_name).stem]
+    elements: List[Dict[str, Any]] = []
+    if valid_magic or unique_paths:
+        for idx, nm in enumerate(labels[:25]):
+            elements.append(
+                _make_bim_box(f"UEPKG_{idx}", f"UE {nm}", [idx * 2.5, 0.0, 0.0], [idx * 2.5 + 1.6, 2.2, 1.6], source_name, "UE5-PACKAGE")
+            )
+    return {
+        "source": source_name,
+        "format": Path(source_name).suffix.lower().lstrip(".") or "uasset",
+        "valid_unreal_package": valid_magic,
+        "package_paths": unique_paths,
+        "bim_elements": elements,
+    }
+
+
+def export_scene_to_blender_py(elements: List[Dict[str, Any]], *, title: str = "PLE_Blender_Scene") -> str:
+    """Export canonical Y-up BIM scene to an executable Blender 4.x `bpy` Python build script (Z-up)."""
+    lines = [
+        f"# Blender Python (`bpy`) Build Script: {title}",
+        "import bpy",
+        "bpy.ops.object.select_all(action='SELECT')",
+        "bpy.ops.object.delete(use_global=False)",
+        "",
+    ]
+    for idx, el in enumerate(elements):
+        mn = el.get("min_xyz") or [0.0, 0.0, 0.0]
+        mx = el.get("max_xyz") or [1.0, 1.0, 1.0]
+        sx = max(0.05, float(mx[0]) - float(mn[0]))
+        sy_elev = max(0.05, float(mx[1]) - float(mn[1]))
+        sz_depth = max(0.05, float(mx[2]) - float(mn[2]))
+        cx = 0.5 * (float(mn[0]) + float(mx[0]))
+        cy_bl = -0.5 * (float(mn[2]) + float(mx[2]))
+        cz_bl = 0.5 * (float(mn[1]) + float(mx[1]))
+        nm = str(el.get("name") or el.get("id") or f"PLE_Part_{idx}").replace("'", "")
+        lines.extend([
+            f"bpy.ops.mesh.primitive_cube_add(size=1.0, location=({cx:.3f}, {cy_bl:.3f}, {cz_bl:.3f}))",
+            f"obj_{idx} = bpy.context.active_object",
+            f"obj_{idx}.name = '{nm}'",
+            f"obj_{idx}.scale = ({sx:.3f}, {sz_depth:.3f}, {sy_elev:.3f})",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def export_scene_to_unreal_t3d(elements: List[Dict[str, Any]], *, title: str = "PLE_Unreal_Level") -> str:
+    """Export canonical Y-up BIM scene to Unreal Engine 5 `.t3d` Actor Level (cm, Z-up, Chaos rigid-body flags)."""
+    lines = ["Begin Map", "   Begin Level"]
+    for idx, el in enumerate(elements):
+        mn = el.get("min_xyz") or [0.0, 0.0, 0.0]
+        mx = el.get("max_xyz") or [1.0, 1.0, 1.0]
+        cx_cm = 0.5 * (float(mn[0]) + float(mx[0])) * 100.0
+        cy_cm = 0.5 * (float(mn[2]) + float(mx[2])) * 100.0
+        cz_cm = float(mn[1]) * 100.0
+        sx = max(0.1, float(mx[0]) - float(mn[0]))
+        sy = max(0.1, float(mx[2]) - float(mn[2]))
+        sz = max(0.1, float(mx[1]) - float(mn[1]))
+        nm = re.sub(r"[^A-Za-z0-9_]", "_", str(el.get("id") or f"PLE_Actor_{idx}"))
+        dyn = str(el.get("body_type", "static")).lower() == "dynamic"
+        lines.extend([
+            f"      Begin Actor Class=/Script/Engine.StaticMeshActor Name={nm} Archetype=/Script/Engine.StaticMeshActor'/Script/Engine.Default__StaticMeshActor'",
+            f"         Begin Object Class=/Script/Engine.StaticMeshComponent Name=\"StaticMeshComponent0\"",
+            "            StaticMesh=/Engine/BasicShapes/Cube.Cube",
+            f"            RelativeLocation=(X={cx_cm:.2f},Y={cy_cm:.2f},Z={cz_cm:.2f})",
+            f"            RelativeScale3D=(X={sx:.3f},Y={sy:.3f},Z={sz:.3f})",
+            f"            BodyInstance=(bSimulatePhysics={'True' if dyn else 'False'})",
+            "         End Object",
+            "      End Actor",
+        ])
+    lines.extend(["   End Level", "End Map"])
+    return "\n".join(lines) + "\n"
 
 
 def deep_parse_sculta_source(text: str, source_name: str) -> Dict[str, Any]:

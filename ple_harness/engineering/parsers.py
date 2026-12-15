@@ -14,12 +14,20 @@ from .cad_understanding import (
     _CODE_PATTERNS,
     _REVISION_RE,
     _UNIT_TAG_RE,
+    deep_parse_blend,
+    deep_parse_dae,
     deep_parse_dxf,
+    deep_parse_fbx,
     deep_parse_glb,
+    deep_parse_gltf_json,
     deep_parse_ifc_step,
     deep_parse_obj,
     deep_parse_sculta_source,
     deep_parse_stl,
+    deep_parse_udatasmith,
+    deep_parse_unreal_t3d,
+    deep_parse_unreal_uasset,
+    deep_parse_usd,
 )
 
 
@@ -215,7 +223,50 @@ def parse_engineering_file(path: Path, *, max_chars: int = 16000) -> ParsedEngin
             bim_elements=glb.get("bim_elements", []),
         )
 
+    if suffix == ".blend":
+        raw_bytes = path.read_bytes()
+        bl = deep_parse_blend(raw_bytes, rel_name)
+        summary = (
+            f"Blender {rel_name}: valid={bl.get('valid_blender_header')}, ver={bl.get('blender_version')}, "
+            f"datablocks={bl.get('object_datablocks', [])[:15]}"
+        )
+        return ParsedEngineeringFile(path=str(path), kind="blend", text_summary=summary, structured=bl, bim_elements=bl.get("bim_elements", []))
+
+    if suffix == ".fbx":
+        raw_bytes = path.read_bytes()
+        fbx = deep_parse_fbx(raw_bytes, rel_name)
+        summary = f"FBX ({fbx.get('encoding')}) {rel_name}: models={fbx.get('models', [])[:15]}"
+        return ParsedEngineeringFile(path=str(path), kind="fbx", text_summary=summary, structured=fbx, bim_elements=fbx.get("bim_elements", []))
+
+    if suffix in (".usd", ".usda", ".usdc"):
+        raw_bytes = path.read_bytes()
+        usd = deep_parse_usd(raw_bytes, rel_name)
+        summary = f"OpenUSD {rel_name}: prims={usd.get('prims', [])[:15]}, elements={len(usd.get('bim_elements', []))}"
+        return ParsedEngineeringFile(path=str(path), kind="usd", text_summary=summary, structured=usd, bim_elements=usd.get("bim_elements", []))
+
+    if suffix in (".uasset", ".umap"):
+        raw_bytes = path.read_bytes()
+        ua = deep_parse_unreal_uasset(raw_bytes, rel_name)
+        summary = f"Unreal Package {rel_name}: valid={ua.get('valid_unreal_package')}, paths={ua.get('package_paths', [])[:12]}"
+        return ParsedEngineeringFile(path=str(path), kind=suffix.lstrip("."), text_summary=summary, structured=ua, bim_elements=ua.get("bim_elements", []))
+
     raw_text = read_text_auto(path)
+
+    if suffix == ".gltf":
+        gltf = deep_parse_gltf_json(raw_text, rel_name)
+        return ParsedEngineeringFile(path=str(path), kind="gltf", text_summary=f"GLTF {rel_name}: elements={len(gltf.get('bim_elements', []))}", structured=gltf, bim_elements=gltf.get("bim_elements", []))
+
+    if suffix == ".dae":
+        dae = deep_parse_dae(raw_text, rel_name)
+        return ParsedEngineeringFile(path=str(path), kind="dae", text_summary=f"Collada DAE {rel_name}: elements={len(dae.get('bim_elements', []))}", structured=dae, bim_elements=dae.get("bim_elements", []))
+
+    if suffix == ".t3d":
+        t3d = deep_parse_unreal_t3d(raw_text, rel_name)
+        return ParsedEngineeringFile(path=str(path), kind="t3d", text_summary=f"Unreal T3D {rel_name}: actors={t3d.get('actors', [])[:15]}", structured=t3d, bim_elements=t3d.get("bim_elements", []))
+
+    if suffix == ".udatasmith":
+        dsm = deep_parse_udatasmith(raw_text, rel_name)
+        return ParsedEngineeringFile(path=str(path), kind="udatasmith", text_summary=f"Unreal Datasmith {rel_name}: elements={len(dsm.get('bim_elements', []))}", structured=dsm, bim_elements=dsm.get("bim_elements", []))
 
     if suffix == ".dxf":
         dxf = deep_parse_dxf(raw_text, rel_name)

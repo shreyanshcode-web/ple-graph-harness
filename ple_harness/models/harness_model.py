@@ -57,7 +57,11 @@ def _extract_workspace_files(user_prompt: str) -> List[str]:
             continue
         if any(
             clean.lower().endswith(ext)
-            for ext in (".json", ".csv", ".md", ".txt", ".yaml", ".yml", ".ifc", ".dxf", ".step", ".stp", ".stl", ".obj", ".glb", ".sculta")
+            for ext in (
+                ".json", ".csv", ".md", ".txt", ".yaml", ".yml", ".ifc", ".dxf", ".step", ".stp",
+                ".stl", ".obj", ".glb", ".gltf", ".blend", ".fbx", ".dae", ".t3d", ".udatasmith",
+                ".usd", ".usda", ".usdc", ".uasset", ".umap", ".sculta",
+            )
         ):
             if clean not in out:
                 out.append(clean)
@@ -307,7 +311,7 @@ class PLEAutonomousHarnessModel(ModelProvider):
                 except Exception:
                     pass
 
-        cad_exts = (".ifc", ".dxf", ".step", ".stp", ".stl", ".obj", ".glb", ".sculta")
+        cad_exts = (".ifc", ".dxf", ".step", ".stp", ".stl", ".obj", ".glb", ".gltf", ".blend", ".fbx", ".dae", ".t3d", ".udatasmith", ".usd", ".usda", ".usdc", ".uasset", ".umap", ".sculta")
         cad_pending = [wf for wf in workspace_files if wf not in already_inspected and wf.lower().endswith(cad_exts)]
         if cad_pending:
             wf = cad_pending[0]

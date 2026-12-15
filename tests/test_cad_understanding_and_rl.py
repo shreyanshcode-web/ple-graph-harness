@@ -156,6 +156,50 @@ def test_deep_cad_parsers_dxf_ifc_stl_obj_glb_sculta(tmp_path: Path) -> None:
     sc_res = deep_parse_sculta_source("# gear\ng = gear(14, 0.5, 0.2)\nclearance(g, g)\n", "gear.sculta")
     assert sc_res["syntax_clean"] is True and sc_res["clearance_checks"] == 1
 
+    # 5. Blender (.blend, .fbx, .dae, .gltf) & Unreal Engine (.t3d, .udatasmith, .usda, .uasset)
+    from ple_harness.engineering.cad_understanding import (
+        deep_parse_blend,
+        deep_parse_dae,
+        deep_parse_fbx,
+        deep_parse_gltf_json,
+        deep_parse_udatasmith,
+        deep_parse_unreal_t3d,
+        deep_parse_unreal_uasset,
+        deep_parse_usd,
+        export_scene_to_blender_py,
+        export_scene_to_unreal_t3d,
+    )
+
+    blend_mock = b"BLENDER-v402" + b"\x00OBGirder_W18\x00" + b"\x00MECooling_Tower\x00"
+    bl = deep_parse_blend(blend_mock, "facility.blend")
+    assert bl["valid_blender_header"] is True and len(bl["bim_elements"]) == 2
+
+    t3d_txt = export_scene_to_unreal_t3d(bl["bim_elements"], title="TestMap")
+    t3d_res = deep_parse_unreal_t3d(t3d_txt, "TestMap.t3d")
+    assert len(t3d_res["bim_elements"]) == 2
+
+    py_script = export_scene_to_blender_py(bl["bim_elements"], title="TestBlend")
+    assert "bpy.ops.mesh.primitive_cube_add" in py_script
+
+    fbx_ascii = 'Model: 1, "Model::ChilledWaterPump", "Mesh" { Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A", 200.0, 0.0, 300.0 } }'
+    assert len(deep_parse_fbx(fbx_ascii.encode("utf-8"), "pump.fbx")["bim_elements"]) == 1
+
+    dae_txt = '<COLLADA><library_visual_scenes><visual_scene><node name="SteelBeam"><translate>2 3 4</translate></node></visual_scene></library_visual_scenes></COLLADA>'
+    assert len(deep_parse_dae(dae_txt, "beam.dae")["bim_elements"]) == 1
+
+    dsm_txt = '<DatasmithUnrealScene><Actor name="MainDuct"><Transform tx="300" ty="200" tz="320" sx="2" sy="1" sz="0.5"/></Actor></DatasmithUnrealScene>'
+    assert len(deep_parse_udatasmith(dsm_txt, "mep.udatasmith")["bim_elements"]) == 1
+
+    usda_txt = '#usda 1.0\ndef Cube "Switchboard_MSB1" { double size = 1.5; double3 xformOp:translate = (2.0, 1.0, 1.5) }'
+    assert len(deep_parse_usd(usda_txt.encode("utf-8"), "sub.usda")["bim_elements"]) == 1
+
+    uasset_mock = b"\xC1\x83\x2A\x9E\x00\x00/Game/Facility/SM_ChillerTower\x00"
+    ua = deep_parse_unreal_uasset(uasset_mock, "SM_ChillerTower.uasset")
+    assert ua["valid_unreal_package"] is True and len(ua["bim_elements"]) == 1
+
+    gltf_res = deep_parse_gltf_json(gltf_json.decode("utf-8"), "cooler.gltf")
+    assert gltf_res["valid"] is True and len(gltf_res["bim_elements"]) == 1
+
     card = encode_cad_context_for_model(bim_elements=p_ifc.bim_elements, clash_report=p_ifc.structured["clash_report"], codes_detected=["AISC 360"], units_detected=["mm", "m"])
     assert "CRITICAL CLASHES DETECTED" in card
     state_vec = extract_cad_state_features(bim_elements=p_ifc.bim_elements, clash_report=p_ifc.structured["clash_report"], file_kinds=["ifc", "dxf", "stl"], units_detected=["m", "ft"])

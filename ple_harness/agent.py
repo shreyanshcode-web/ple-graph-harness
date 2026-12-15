@@ -496,7 +496,8 @@ class PLEEngineeringAgent:
         # Read up to 60 CAD/BIM/spec/table files immediately into Graph Memory & Vector DB (handles 30-50+ file bundles)
         supported_exts = (
             ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".pdf",
-            ".ifc", ".step", ".stp", ".dxf", ".stl", ".obj", ".glb", ".sculta",
+            ".ifc", ".step", ".stp", ".dxf", ".stl", ".obj", ".glb", ".gltf",
+            ".blend", ".fbx", ".dae", ".t3d", ".udatasmith", ".usd", ".usda", ".usdc", ".uasset", ".umap", ".sculta",
         )
         ingested_preview: List[str] = []
         file_kinds: List[str] = []

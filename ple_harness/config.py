@@ -105,7 +105,7 @@ class HarnessConfig:
         default_factory=lambda: int(os.environ.get("PLE_TELEMETRY_PORT", "8080"))
     )
     enable_telemetry_server: bool = field(
-        default_factory=lambda: os.environ.get("PLE_ENABLE_TELEMETRY", "false").lower() == "true"
+        default_factory=lambda: os.environ.get("PLE_ENABLE_TELEMETRY", "false").strip().lower() in ("true", "1", "yes")
     )
 
     def __post_init__(self) -> None:

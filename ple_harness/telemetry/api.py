@@ -11,17 +11,27 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..engineering.cad_understanding import (
+    deep_parse_blend,
+    deep_parse_dae,
     deep_parse_dxf,
+    deep_parse_fbx,
     deep_parse_glb,
+    deep_parse_gltf_json,
     deep_parse_ifc_step,
     deep_parse_obj,
     deep_parse_sculta_source,
     deep_parse_stl,
+    deep_parse_udatasmith,
+    deep_parse_unreal_t3d,
+    deep_parse_unreal_uasset,
+    deep_parse_usd,
     encode_cad_context_for_model,
+    export_scene_to_blender_py,
+    export_scene_to_unreal_t3d,
 )
 from ..engineering.physics_sim import ENVIRONMENT_PRESETS, simulate_physics_steps
 from ..engineering.sculta_engine import SCULTA_DISCIPLINE_TEMPLATES
-from ..engineering.solvers import detect_3d_clashes
+from ..engineering.solvers import detect_3d_clashes, export_elements_to_ifc4
 from ..rl import CADRLPolicyEngine, KAGGLE_PRETRAINED_MODELS, compute_cad_rl_reward
 from ..security.sandbox import SecurityGuard
 
@@ -696,6 +706,22 @@ def start_telemetry_server(
                         parsed = deep_parse_obj(text_str, fname)
                     elif ext == "glb":
                         parsed = deep_parse_glb(raw_bytes, fname)
+                    elif ext == "gltf":
+                        parsed = deep_parse_gltf_json(text_str, fname)
+                    elif ext == "blend":
+                        parsed = deep_parse_blend(raw_bytes, fname)
+                    elif ext == "fbx":
+                        parsed = deep_parse_fbx(raw_bytes, fname)
+                    elif ext == "dae":
+                        parsed = deep_parse_dae(text_str, fname)
+                    elif ext == "t3d":
+                        parsed = deep_parse_unreal_t3d(text_str, fname)
+                    elif ext == "udatasmith":
+                        parsed = deep_parse_udatasmith(text_str, fname)
+                    elif ext in ("usd", "usda", "usdc"):
+                        parsed = deep_parse_usd(raw_bytes, fname)
+                    elif ext in ("uasset", "umap"):
+                        parsed = deep_parse_unreal_uasset(raw_bytes, fname)
                     elif ext == "sculta":
                         parsed = deep_parse_sculta_source(text_str, fname)
                     else:
@@ -783,6 +809,22 @@ def start_telemetry_server(
                     bypass_cache=bool(payload.get("bypass_cache")),
                 )
                 self._send_json(HTTPStatus.OK, res, extra_headers=hdrs)
+                return
+
+            if self.path == "/api/cad/export":
+                fmt = str(payload.get("format") or "t3d").lower().lstrip(".")
+                els = payload.get("elements") or []
+                title = str(payload.get("title") or "PLE_Engineered_Scene")
+                if fmt in ("py", "blender"):
+                    out_txt = export_scene_to_blender_py(els, title=title)
+                    fname = "ple_scene_blender.py"
+                elif fmt in ("t3d", "unreal"):
+                    out_txt = export_scene_to_unreal_t3d(els, title=title)
+                    fname = "ple_scene_unreal.t3d"
+                else:
+                    out_txt = export_elements_to_ifc4(els, project_name=title)
+                    fname = "ple_scene_model.ifc"
+                self._send_json(HTTPStatus.OK, {"ok": True, "format": fmt, "filename": fname, "content": out_txt})
                 return
 
             if self.path == "/api/rl/train":

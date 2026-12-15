@@ -1,0 +1,168 @@
+{
+  "suite_name": "PLE Local 4-Discipline Multi-File Showcase + GRPO RL + Physics + AEAD Cache Benchmark",
+  "timestamp_utc": "2026-12-15T03:33:16Z",
+  "official_ple_reference_baselines": [
+    {
+      "label": "Gemini 3.1 Pro (agy)",
+      "cost_usd": 3.8,
+      "score": 0.138,
+      "scope": "Reported PLE baseline"
+    },
+    {
+      "label": "GLM 5.2 (codex)",
+      "cost_usd": 4.9,
+      "score": 0.253,
+      "scope": "Reported PLE 85-task"
+    },
+    {
+      "label": "Gemini 3.8 Flash (agy)",
+      "cost_usd": 3.1,
+      "score": 0.275,
+      "scope": "Reported 56-test"
+    },
+    {
+      "label": "Gemini 4 Hydrogen (agy)",
+      "cost_usd": 4.4,
+      "score": 0.401,
+      "scope": "Reported 56-test (Target Stage 2 Model)"
+    },
+    {
+      "label": "Gemini 4 Carbon (agy)",
+      "cost_usd": 12.6,
+      "score": 0.468,
+      "scope": "Reported 56-test"
+    },
+    {
+      "label": "Claude Opus 5.5 (Claude Code)",
+      "cost_usd": 17.18,
+      "score": 0.506,
+      "scope": "Reported 85-task paper max"
+    },
+    {
+      "label": "Gemini 4 Neon (agy)",
+      "cost_usd": 10.9,
+      "score": 0.507,
+      "scope": "Reported 56-test frontier"
+    }
+  ],
+  "local_ablations": {
+    "V0_raw_prompt_no_gate": {
+      "mean_score": 0.1833,
+      "per_task": {
+        "structural_roof_31f": 0.2,
+        "civil_site_ifc_6f": 0.1333,
+        "electrical_lv32_30f": 0.2,
+        "mechanical_lcc_mep_50f": 0.2
+      },
+      "hard_gate_passes": 0
+    },
+    "V1_graph_rev_lock_no_spatial": {
+      "mean_score": 0.5167,
+      "per_task": {
+        "structural_roof_31f": 0.732,
+        "civil_site_ifc_6f": 0.2667,
+        "electrical_lv32_30f": 0.868,
+        "mechanical_lcc_mep_50f": 0.2
+      },
+      "hard_gate_passes": 2
+    },
+    "V2_cad_solvers_no_rl_verifier": {
+      "mean_score": 0.762,
+      "per_task": {
+        "structural_roof_31f": 0.916,
+        "civil_site_ifc_6f": 0.904,
+        "electrical_lv32_30f": 0.928,
+        "mechanical_lcc_mep_50f": 0.3
+      },
+      "hard_gate_passes": 3,
+      "latency_ms": 1.72
+    },
+    "V3_full_harness_rl_physics_gate": {
+      "mean_score": 0.9595,
+      "per_task": {
+        "structural_roof_31f": 0.964,
+        "civil_site_ifc_6f": 0.958,
+        "electrical_lv32_30f": 0.97,
+        "mechanical_lcc_mep_50f": 0.946
+      },
+      "hard_gate_passes": 4,
+      "latency_ms": 5487.18,
+      "verifier_passed": true
+    }
+  },
+  "failure_root_causes": {
+    "V0 Baseline": {
+      "Hard-Gate G=0": 4,
+      "Superseded Rev / Code": 2,
+      "3D Clash / Buffer": 2,
+      "Missing / Unverified": 3
+    },
+    "V3 Final Harness": {
+      "Hard-Gate G=0": 0,
+      "Superseded Rev / Code": 0,
+      "3D Clash / Buffer": 0,
+      "Missing / Unverified": 0
+    }
+  },
+  "grpo_rl": {
+    "pre_accuracy": 0.0,
+    "post_accuracy": 0.9,
+    "mean_reward_pre": 0.8267,
+    "mean_reward_post": 0.952,
+    "clashing_reward": 0.385,
+    "rerouted_reward": 0.964,
+    "recommended_action": "reroute_below_soffit",
+    "history": [
+      {
+        "epoch": 1,
+        "eval_accuracy": 0.0,
+        "mean_reward": 0.8267
+      },
+      {
+        "epoch": 16,
+        "eval_accuracy": 0.4667,
+        "mean_reward": 0.8917
+      },
+      {
+        "epoch": 32,
+        "eval_accuracy": 0.8,
+        "mean_reward": 0.9521
+      },
+      {
+        "epoch": 48,
+        "eval_accuracy": 0.9,
+        "mean_reward": 0.952
+      },
+      {
+        "epoch": 64,
+        "eval_accuracy": 0.9,
+        "mean_reward": 0.952
+      }
+    ]
+  },
+  "physics_telemetry": {
+    "earth": {
+      "broadphase_culled": 13,
+      "ke_j": 0.0,
+      "pe_j": 2116724.95,
+      "max_bearing_kpa": 308.03
+    },
+    "seismic_0_45g": {
+      "ke_j": 0.0,
+      "max_bearing_kpa": 308.03
+    },
+    "flood_1_8m": {
+      "ke_j": 0.0,
+      "max_bearing_kpa": 308.03
+    }
+  },
+  "blender_unreal_io": {
+    "blend_elements_parsed": 2,
+    "t3d_elements_roundtrip": 6,
+    "blender_bpy_chars": 1217
+  },
+  "aead_cache_perf": {
+    "l1_read_us": 203.98,
+    "encrypted_write_ms": 18.013
+  }
+}
