@@ -185,9 +185,9 @@ def run_ablation_suite(tmp_dir: Path) -> Dict[str, Any]:
         environment="earth",
     )
     top_elems = rec.get("optimized_objects") or clashing
-    phys_earth = simulate_physics_steps(top_elems, environment="earth", steps=120, solver_profile="unreal_chaos")
-    phys_seismic = simulate_physics_steps(top_elems, environment="seismic", steps=120, solver_profile="nvidia_physx_tgs")
-    phys_flood = simulate_physics_steps(top_elems, environment="flood", steps=120, solver_profile="amd_fidelity_xpbd")
+    phys_earth = simulate_physics_steps(top_elems, environment="earth", steps=45, solver_profile="unreal_chaos")
+    phys_seismic = simulate_physics_steps(top_elems, environment="seismic", steps=45, solver_profile="nvidia_physx_tgs")
+    phys_flood = simulate_physics_steps(top_elems, environment="flood", steps=45, solver_profile="amd_fidelity_xpbd")
 
     # Blender + Unreal roundtrip sanity
     blend_bytes = b"BLENDER-v402\x00OBBeam_W18x40\x00MEChiller_Skid\x00"
@@ -327,48 +327,48 @@ def render_architecture_diagram(out_dir: Path) -> None:
     ax.text(0.02, 0.922, "Stage 2 Container Protocol v1 · Bitemporal Graph + Vector DB · AEAD Redis/SQLite · GRPO RL · Blender/Unreal Physics Studio", fontsize=9.6, color="#475569")
 
     # Left: Harness Serve Container
-    ax.add_patch(patches.FancyBboxPatch((0.02, 0.06), 0.59, 0.82, boxstyle="round,pad=0.015,rounding_size=0.02", facecolor="#eff6ff", edgecolor="#2563eb", linewidth=2.2))
-    ax.text(0.038, 0.855, "Harness Serve Container (Read-Only /opt/harness · 2 CPU · 4 GB RAM · 0.0.0.0:$PORT)", fontsize=10.5, fontweight="bold", color="#1d4ed8")
+    ax.add_patch(patches.FancyBboxPatch((0.02, 0.06), 0.56, 0.82, boxstyle="round,pad=0.015,rounding_size=0.02", facecolor="#eff6ff", edgecolor="#2563eb", linewidth=2.2))
+    ax.text(0.036, 0.855, "Harness Serve Container (Read-Only /opt/harness · 2 CPU · 4 GB RAM · 0.0.0.0:$PORT)", fontsize=10.0, fontweight="bold", color="#1d4ed8")
 
-    _box(ax, (0.04, 0.62), 0.26, 0.20, "1. Bitemporal Graph + Vector DB",
+    _box(ax, (0.036, 0.62), 0.25, 0.20, "1. Bitemporal Graph + Vector DB",
          "LocalTemporalGraph (valid_at / invalid_at)\nInsightForge & PanoramaSearch (Rev A -> Rev B)\nEncryptedVectorStore (HKDF + AEAD cosine)\nPer-Model Namespaced Storage",
          fc="#ffffff", ec="#2563eb")
-    _box(ax, (0.33, 0.62), 0.26, 0.20, "2. Universal Model & MCP Relay",
+    _box(ax, (0.314, 0.62), 0.25, 0.20, "2. Universal Model & MCP Relay",
          "Google Stage 2 (Gemini 4 Hydrogen / Neon)\nHuggingFace + Kaggle Open-Weight Bridge\nStreamable HTTP MCP Relay (tools/list -> compact)\nAPI Middleware: HTTP 400 param sanitizer",
          fc="#ffffff", ec="#0284c7")
-    _box(ax, (0.04, 0.36), 0.26, 0.21, "3. AEAD Redis L1 + SQLite WAL",
+    _box(ax, (0.036, 0.36), 0.25, 0.21, "3. AEAD Redis L1 + SQLite WAL",
          "AES-256-GCM / ChaCha20-Poly1305 AEAD\nHKDF-SHA512 Keyed + Redis API Cache\nSQLite WAL L2 Persistent Cache\nHMAC-SHA256 Merkle Audit Ledger",
          fc="#ffffff", ec="#059669")
-    _box(ax, (0.33, 0.36), 0.26, 0.21, "4. CAD, GRPO RL & Hard-Gate",
+    _box(ax, (0.314, 0.36), 0.25, 0.21, "4. CAD, GRPO RL & Hard-Gate",
          "Parsers: IFC4, DXF, STEP, .blend, .t3d, USD\nCADRLPolicyEngine (GRPO Best-of-N Reroute)\n4 Solvers (Roof/Site/LV-32/Cooling LCC)\n6-DOF Physics + EngineeringVerifier Gate",
          fc="#ffffff", ec="#7c3aed")
-    _box(ax, (0.04, 0.09), 0.55, 0.22, "PLE Protocol v1 WebSocket Runtime (serve.py + TaskBridge + Telemetry API)",
+    _box(ax, (0.036, 0.09), 0.528, 0.22, "PLE Protocol v1 WebSocket Runtime (serve.py + TaskBridge + Telemetry API)",
          "ping_interval=None · Chunked write_file (<10 MB) · <2s cancel unwind · done.final_message\nOptional Telemetry/3D Server (:8080) -> React + Three.js + cannon-es 3D Studio (ple-3d-studio)",
          fc="#0f172a", ec="#0f172a", tc="#38bdf8", bc="#e2e8f0")
 
     # Right Top: Egress Proxy & Kaggle/HF RL
-    _box(ax, (0.66, 0.63), 0.315, 0.24, "Google Egress Proxy & Kaggle RL",
+    _box(ax, (0.675, 0.63), 0.305, 0.24, "Google Egress Proxy & Kaggle RL",
          "Evaluator Proxy injects MODEL_BASE_URL\nStage 2 Target: google-cloud/gemini-4-hydrogen\nOffline GRPO Training on Kaggle GPU/TPU:\ngemma-4-e2b-it & Qwen2.5-Coder-3B -> .npz ckpt",
          fc="#fefce8", ec="#ca8a04", tc="#854d0e", bc="#713f12")
 
     # Right Mid: Task Container
-    _box(ax, (0.66, 0.34), 0.315, 0.24, "Zero-Internet Linux Task Container",
+    _box(ax, (0.675, 0.34), 0.305, 0.24, "Zero-Internet Linux Task Container",
          "~6-50+ interdependent native project files\nPDF specs, DXF/IFC4 BIM, spreadsheets\nLocal Streamable HTTP MCP services\nContainer exec / read_file / write_file / http",
          fc="#f0fdf4", ec="#16a34a", tc="#166534", bc="#14532d")
 
     # Right Bottom: Separated 3D Studio Frontend
-    _box(ax, (0.66, 0.06), 0.315, 0.23, "PLE 3D Studio Web Platform (Vercel)",
+    _box(ax, (0.675, 0.06), 0.305, 0.23, "PLE 3D Studio Web Platform (Vercel)",
          "Separated Landing Page + Blender-Style Plane\nUE5 Chaos 6-DOF + NVIDIA PhysX TGS/DLSS\nAMD Spatial Hash + FidelityFX GLSL RCAS\nBlender .blend/.py & Unreal .t3d/.usda I/O",
          fc="#f5f3ff", ec="#7c3aed", tc="#5b21b6", bc="#4c1d95")
 
-    ax.annotate("", xy=(0.66, 0.74), xytext=(0.61, 0.74), arrowprops=dict(arrowstyle="<->", color="#b45309", lw=2.2))
-    ax.text(0.635, 0.77, "HTTPS\nProxy", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#b45309")
+    ax.annotate("", xy=(0.675, 0.74), xytext=(0.58, 0.74), arrowprops=dict(arrowstyle="<->", color="#b45309", lw=2.2))
+    ax.text(0.627, 0.765, "HTTPS\nProxy", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#b45309")
 
-    ax.annotate("", xy=(0.66, 0.46), xytext=(0.61, 0.46), arrowprops=dict(arrowstyle="<->", color="#15803d", lw=2.2))
-    ax.text(0.635, 0.49, "WS v1", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#15803d")
+    ax.annotate("", xy=(0.675, 0.46), xytext=(0.58, 0.46), arrowprops=dict(arrowstyle="<->", color="#15803d", lw=2.2))
+    ax.text(0.627, 0.485, "WS v1", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#15803d")
 
-    ax.annotate("", xy=(0.66, 0.18), xytext=(0.61, 0.18), arrowprops=dict(arrowstyle="<->", color="#7c3aed", lw=2.2))
-    ax.text(0.635, 0.21, "REST", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#7c3aed")
+    ax.annotate("", xy=(0.675, 0.18), xytext=(0.58, 0.18), arrowprops=dict(arrowstyle="<->", color="#7c3aed", lw=2.2))
+    ax.text(0.627, 0.205, "REST", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color="#7c3aed")
 
     fig.tight_layout()
     fig.savefig(out_dir / "fig1_architecture.png", dpi=160)
@@ -406,16 +406,19 @@ def render_physics_engine_diagram(data: Dict[str, Any], out_dir: Path) -> None:
 
     # Live measured physics readout strip at bottom
     pt = data["physics_telemetry"]
-    strip_text = (
-        f"LIVE VERIFIED PYTHON SOLVER BENCHMARK (120 FixedUpdate Steps = 2.0s Sim Time across 3 Environments):   "
-        f"Earth UE5 Chaos -> Culled {pt['earth']['broadphase_culled']} pairs | Max Bearing {pt['earth']['max_bearing_kpa']} kPa   |   "
-        f"Seismic 0.45g NV PhysX TGS -> KE {pt['seismic_0_45g']['ke_j']} J   |   "
-        f"Flood Y=1.8m AMD XPBD -> Buoyant KE {pt['flood_1_8m']['ke_j']} J"
+    line1 = (
+        f"LIVE PYTHON VERIFIER (45 FixedUpdate Steps = 0.75s, 6 Bodies):  "
+        f"Earth UE5 Chaos -> Culled {pt['earth']['broadphase_culled']} pairs | PE {pt['earth']['pe_j']:.1f} J | Max Bearing {pt['earth']['max_bearing_kpa']} kPa"
+    )
+    line2 = (
+        f"Seismic 0.45g NV PhysX TGS (5 substeps) -> Kinetic {pt['seismic_0_45g']['ke_j']} J   |   "
+        f"Flood Basin Y=1.8m AMD XPBD -> Kinetic {pt['flood_1_8m']['ke_j']} J"
     )
     ax.add_patch(patches.FancyBboxPatch((0.02, 0.08), 0.96, 0.31, boxstyle="round,pad=0.014,rounding_size=0.015", facecolor="#0f172a", edgecolor="#1e293b", linewidth=1.6))
     ax.text(0.04, 0.33, "Deterministic Cross-Engine Parity: Browser 6-DOF Cannon-es Interactive Plane <-> Headless Python Verifier", fontsize=10.2, fontweight="bold", color="#38bdf8")
-    ax.text(0.04, 0.21, strip_text, fontsize=8.5, color="#e2e8f0", linespacing=1.45, wrap=True)
-    ax.text(0.04, 0.115, f"Measured Blender .blend parsed objects: {data['blender_unreal_io']['blend_elements_parsed']}   |   Unreal .t3d Z-up -> Y-up roundtrip: {data['blender_unreal_io']['t3d_elements_roundtrip']} actors   |   AES-256-GCM L1 read: {data['aead_cache_perf']['l1_read_us']} us/op", fontsize=8.5, color="#34d399")
+    ax.text(0.04, 0.245, line1, fontsize=8.4, color="#e2e8f0")
+    ax.text(0.04, 0.185, line2, fontsize=8.4, color="#e2e8f0")
+    ax.text(0.04, 0.115, f"Measured Blender .blend parsed objects: {data['blender_unreal_io']['blend_elements_parsed']}   |   Unreal .t3d Z-up -> Y-up roundtrip: {data['blender_unreal_io']['t3d_elements_roundtrip']} actors   |   AES-256-GCM L1 read: {data['aead_cache_perf']['l1_read_us']} us/op", fontsize=8.4, color="#34d399")
 
     fig.tight_layout()
     fig.savefig(out_dir / "fig_physics_engine.png", dpi=160)
@@ -431,11 +434,21 @@ def render_eval_and_failure_plots(data: Dict[str, Any], out_dir: Path) -> None:
     xs = [r["cost_usd"] for r in refs]
     ys = [r["score"] for r in refs]
     ax1.scatter(xs, ys, s=85, c="#64748b", alpha=0.85, zorder=3, label="Published PLE Baselines")
+    offsets = {
+        "Gemini 3.1 Pro (agy)": (0, 8),
+        "GLM 5.2 (codex)": (0, -14),
+        "Gemini 3.8 Flash (agy)": (0, 8),
+        "Gemini 4 Hydrogen (agy)": (0, 10),
+        "Gemini 4 Carbon (agy)": (0, -14),
+        "Claude Opus 5.5 (Claude Code)": (-6, -15),
+        "Gemini 4 Neon (agy)": (-14, 10),
+    }
     for r in refs:
         color = "#2563eb" if "Hydrogen" in r["label"] else ("#16a34a" if "Neon" in r["label"] else "#334155")
         if "Hydrogen" in r["label"] or "Neon" in r["label"]:
             ax1.scatter([r["cost_usd"]], [r["score"]], s=130, c=color, zorder=4)
-        ax1.annotate(r["label"], (r["cost_usd"], r["score"]), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=7.6, color=color, fontweight="bold" if color != "#334155" else "normal")
+        ox, oy = offsets.get(r["label"], (0, 8))
+        ax1.annotate(r["label"], (r["cost_usd"], r["score"]), textcoords="offset points", xytext=(ox, oy), ha="center", fontsize=7.6, color=color, fontweight="bold" if color != "#334155" else "normal")
 
     ax1.axhline(0.138, color="#dc2626", linestyle="--", linewidth=1.3, label="Stage 2 Qualification Floor (0.138)")
     ax1.plot([3.10, 4.40, 10.90], [0.275, 0.401, 0.507], color="#16a34a", linewidth=2.0, linestyle="-.", label="Ref. Pareto Frontier")

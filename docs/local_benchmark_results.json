@@ -1,6 +1,6 @@
 {
   "suite_name": "PLE Local 4-Discipline Multi-File Showcase + GRPO RL + Physics + AEAD Cache Benchmark",
-  "timestamp_utc": "2026-12-15T03:33:16Z",
+  "timestamp_utc": "2026-12-15T03:34:21Z",
   "official_ple_reference_baselines": [
     {
       "label": "Gemini 3.1 Pro (agy)",
@@ -75,7 +75,7 @@
         "mechanical_lcc_mep_50f": 0.3
       },
       "hard_gate_passes": 3,
-      "latency_ms": 1.72
+      "latency_ms": 2.93
     },
     "V3_full_harness_rl_physics_gate": {
       "mean_score": 0.9595,
@@ -86,7 +86,7 @@
         "mechanical_lcc_mep_50f": 0.946
       },
       "hard_gate_passes": 4,
-      "latency_ms": 5487.18,
+      "latency_ms": 7611.26,
       "verifier_passed": true
     }
   },
@@ -143,16 +143,16 @@
   "physics_telemetry": {
     "earth": {
       "broadphase_culled": 13,
-      "ke_j": 0.0,
-      "pe_j": 2116724.95,
+      "ke_j": 581655.12,
+      "pe_j": 2127094.68,
       "max_bearing_kpa": 308.03
     },
     "seismic_0_45g": {
-      "ke_j": 0.0,
+      "ke_j": 584380.9,
       "max_bearing_kpa": 308.03
     },
     "flood_1_8m": {
-      "ke_j": 0.0,
+      "ke_j": 146900.57,
       "max_bearing_kpa": 308.03
     }
   },
@@ -162,7 +162,7 @@
     "blender_bpy_chars": 1217
   },
   "aead_cache_perf": {
-    "l1_read_us": 203.98,
-    "encrypted_write_ms": 18.013
+    "l1_read_us": 102.11,
+    "encrypted_write_ms": 22.121
   }
 }
