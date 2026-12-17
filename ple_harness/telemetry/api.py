@@ -231,8 +231,27 @@ def start_telemetry_server(
             if not self._authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return
-            if self.path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "service": "ple-graph-harness"})
+            if self.path in ("/", "/health", "/api/health"):
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        "service": "ple-graph-harness",
+                        "endpoints": [
+                            "/health",
+                            "/api/health",
+                            "/api/state",
+                            "/api/graph",
+                            "/api/scene3d",
+                            "/api/cad/understand",
+                            "/api/cad/export",
+                            "/api/physics/simulate",
+                            "/api/rl/status",
+                            "/api/mcp",
+                        ],
+                    },
+                )
             elif self.path == "/api/gemini-agent":
                 import os
 

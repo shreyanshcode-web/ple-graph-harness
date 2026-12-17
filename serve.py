@@ -236,37 +236,43 @@ async def handle_ws_connection(ws: ServerConnection, runtime: PLEHarnessRuntime)
             pass
 
 
+def build_seeded_telemetry_agent(runtime: PLEHarnessRuntime) -> PLEEngineeringAgent:
+    """Create and seed the Graph Memory + CAD telemetry agent shared by serve.py and render_server.py."""
+    agent = PLEEngineeringAgent(runtime, session_id="standby_v2")
+    if agent.graph.statistics()["superseded_edges"] == 0:
+        agent.updater.record_observation(
+            action_type="INGEST_FILE",
+            source_ref="Sheet_M201_RevA.md",
+            content=(
+                "Sheet M-201 specifies Main Supply Duct 24x14 and chilled_water_flow = 120 GPM "
+                "per ASHRAE 90.1. Sheet S-102 defines W18x40 infill beam soffit at +3.45m."
+            ),
+        )
+        agent.updater.record_observation(
+            action_type="REVISION_UPDATE",
+            source_ref="Addendum_2_RevB.md",
+            content=(
+                "Revision B supersedes Rev A: chilled_water_flow = 145 GPM on Sheet M-201; "
+                "Main Supply Duct 24x14 rerouted below W18x40 beam per AISC 360 and NFPA 13."
+            ),
+        )
+        agent.updater.flush_now()
+        runtime.audit.record(
+            session_id="standby",
+            event_type="telemetry_demo_seeded",
+            payload={"graph_stats": agent.graph.statistics()},
+        )
+    agent._sync_telemetry([])
+    return agent
+
+
 async def serve_forever() -> None:
     cfg = HarnessConfig.from_submission_yaml()
     runtime = PLEHarnessRuntime(cfg)
 
     if cfg.enable_telemetry_server:
         # Expose telemetry & MCP HTTP endpoint only when explicitly enabled (Docker/dev UI)
-        dummy_agent = PLEEngineeringAgent(runtime, session_id="standby_v2")
-        if dummy_agent.graph.statistics()["superseded_edges"] == 0:
-            dummy_agent.updater.record_observation(
-                action_type="INGEST_FILE",
-                source_ref="Sheet_M201_RevA.md",
-                content=(
-                    "Sheet M-201 specifies Main Supply Duct 24x14 and chilled_water_flow = 120 GPM "
-                    "per ASHRAE 90.1. Sheet S-102 defines W18x40 infill beam soffit at +3.45m."
-                ),
-            )
-            dummy_agent.updater.record_observation(
-                action_type="REVISION_UPDATE",
-                source_ref="Addendum_2_RevB.md",
-                content=(
-                    "Revision B supersedes Rev A: chilled_water_flow = 145 GPM on Sheet M-201; "
-                    "Main Supply Duct 24x14 rerouted below W18x40 beam per AISC 360 and NFPA 13."
-                ),
-            )
-            dummy_agent.updater.flush_now()
-            runtime.audit.record(
-                session_id="standby",
-                event_type="telemetry_demo_seeded",
-                payload={"graph_stats": dummy_agent.graph.statistics()},
-            )
-        dummy_agent._sync_telemetry([])
+        dummy_agent = build_seeded_telemetry_agent(runtime)
         start_telemetry_server(
             host="0.0.0.0",
             port=cfg.telemetry_port,
